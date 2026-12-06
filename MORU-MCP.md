@@ -8,6 +8,9 @@ branch (`python-archive` tag).
 The host reasons about screenshots and UI elements; `moru-artemis` executes explicit
 device operations via `adb`. No Gemini, OpenAI, or Anthropic API key is required.
 
+Artemis derives parts of its device layer from [Mobile-Use](https://github.com/minitap-ai/mobile-use)
+by **Minitap, Inc.** (Apache-2.0); this project credits Minitap, Inc. for that work. See `NOTICE`.
+
 ## Build and connect
 
 ```sh

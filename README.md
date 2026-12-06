@@ -30,3 +30,10 @@ Configure your MCP host to run the compiled binary over `stdio`:
 - **optional env:** `ADB_HOST`, `ADB_PORT`, `ADB_PATH`
 
 See [MORU-MCP.md](MORU-MCP.md) for the full tool reference and host contract.
+
+## License and Attribution
+
+`moru-artemis` is licensed under the Apache License 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+
+- It is an independent fork of [Artemis](https://github.com/google/artemis) (Copyright 2026 Google LLC, Apache-2.0), rewritten in Rust. It is not maintained, endorsed, or sponsored by Google.
+- Artemis derives parts of its device layer from [Mobile-Use](https://github.com/minitap-ai/mobile-use) by **Minitap, Inc.** (Apache-2.0). In line with Minitap's attribution request, this project credits Minitap, Inc. for that work.
