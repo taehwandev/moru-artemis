@@ -182,8 +182,18 @@ private struct Operations {
         let deadline = Date(timeIntervalSinceNow: timeout)
         switch Elements.resolve(app, locator, wait: timeout) {
         case .success(let element):
-            while !element.isHittable && Date() < deadline {
-                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+            var lastFrame = element.frame
+            while Date() < deadline {
+                if element.isHittable {
+                    if !recentlyActed { break }
+                    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.06))
+                    let nextFrame = element.frame
+                    if nextFrame == lastFrame && !nextFrame.isEmpty { break }
+                    lastFrame = nextFrame
+                } else {
+                    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+                    lastFrame = element.frame
+                }
             }
             guard element.isHittable else { return .failure(.invalid("The matched element is not hittable")) }
             return .success(element.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)))
