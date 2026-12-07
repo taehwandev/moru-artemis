@@ -167,7 +167,8 @@ private struct Operations {
         }
     }
 
-    private func target() -> Result<XCUICoordinate, LocateError> {
+    /// `dx` is the normalized horizontal offset inside a located element (0.5 = center).
+    private func target(dx: CGFloat = 0.5) -> Result<XCUICoordinate, LocateError> {
         if let x = request["x"] as? Double, let y = request["y"] as? Double {
             return .success(Elements.point(app, x, y))
         }
@@ -175,7 +176,7 @@ private struct Operations {
         switch Elements.resolve(app, locator, wait: timeout) {
         case .success(let element):
             guard element.isHittable else { return .failure(.invalid("The matched element is not hittable")) }
-            return .success(element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)))
+            return .success(element.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)))
         case .failure(let error):
             return .failure(error)
         }
@@ -194,16 +195,22 @@ private struct Operations {
     private func type() -> [String: Any] {
         guard let text = request["text"] as? String else { return ["error": "Missing text"] }
         if request["locator"] != nil || request["x"] != nil {
-            switch target() {
+            // Tap the trailing edge so the caret lands after the existing text.
+            switch target(dx: 0.97) {
             case .success(let point): point.tap()
             case .failure(let error): return ["error": error.message]
             }
         }
         let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
         guard focused.waitForExistence(timeout: 2) else { return ["error": "No element has keyboard focus"] }
-        if request["clear"] as? Bool == true, let current = focused.value as? String, !current.isEmpty,
-           current != focused.placeholderValue {
-            focused.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+        if request["clear"] as? Bool == true {
+            // Deletes run backwards from the caret; retry from the trailing edge if text remains.
+            for _ in 0..<3 {
+                guard let current = focused.value as? String, !current.isEmpty,
+                      current != focused.placeholderValue else { break }
+                focused.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+                focused.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+            }
         }
         focused.typeText(text + (request["submit"] as? Bool == true ? "\n" : ""))
         return ["typed": true, "value": focused.value as? String ?? ""]
