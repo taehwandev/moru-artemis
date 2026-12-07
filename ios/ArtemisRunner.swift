@@ -7,6 +7,7 @@ import XCTest
 
 final class ArtemisRunner: XCTestCase {
     private var issue: String?
+    private var lastActionUptime: TimeInterval = 0
 
     @MainActor
     func testServe() throws {
@@ -52,15 +53,15 @@ final class ArtemisRunner: XCTestCase {
         else { return ["error": "Malformed runner request"] }
         issue = nil
         let app = XCUIApplication(bundleIdentifier: bundle)
+        let op = request["op"] as? String ?? ""
         // Target the requested app even when it is in the background.
-        if request["op"] as? String != "press", app.state != .runningForeground {
+        if op != "press", app.state != .runningForeground {
             app.activate()
         }
-        var response = Operations(app: app, request: request).run()
-        // Actions return once the screen stops changing, so the next call sees the result.
-        if ["tap", "type", "scroll", "press"].contains(request["op"] as? String ?? ""),
-           response["error"] == nil {
-            _ = Elements.settledSnapshot(app)
+        let recentlyActed = (ProcessInfo.processInfo.systemUptime - lastActionUptime) < 0.8
+        var response = Operations(app: app, request: request, recentlyActed: recentlyActed).run()
+        if ["tap", "type", "scroll", "press"].contains(op), response["error"] == nil {
+            lastActionUptime = ProcessInfo.processInfo.systemUptime
         }
         if let issue, response["error"] == nil {
             response = ["error": issue]
@@ -74,6 +75,7 @@ final class ArtemisRunner: XCTestCase {
 private struct Operations {
     let app: XCUIApplication
     let request: [String: Any]
+    let recentlyActed: Bool
 
     private var timeout: TimeInterval { Double(request["timeoutMs"] as? Int ?? 0) / 1_000 }
 
@@ -90,7 +92,10 @@ private struct Operations {
     }
 
     private func snapshot() -> [String: Any] {
-        guard let (root, all) = Elements.settledSnapshot(app) else {
+        guard let (root, all) = recentlyActed
+            ? Elements.settledSnapshot(app)
+            : Elements.singleSnapshot(app)
+        else {
             return ["error": "Could not snapshot the app"]
         }
         let window = root.frame
@@ -100,11 +105,12 @@ private struct Operations {
                 && (full || Elements.interactive.contains(node.elementType))
         }
         // An unnamed container (often a table cell) adds nothing when a listed control sits inside it.
+        // Never drop text input controls even when empty and unnamed.
         var seenNodes = Set<String>()
         let unique = shown.filter { seenNodes.insert("\($0.elementType.rawValue)|\($0.label)|\($0.identifier)|\($0.frame)").inserted }
         let visible = full ? unique : unique.filter { node in
             let named = !node.label.isEmpty || !node.identifier.isEmpty || !((node.value as? String) ?? "").isEmpty
-            return named || !unique.contains { other in
+            return named || Elements.textInputs.contains(node.elementType) || !unique.contains { other in
                 other !== node && node.frame.contains(other.frame)
                     && (!other.label.isEmpty || !other.identifier.isEmpty)
             }
@@ -173,8 +179,12 @@ private struct Operations {
             return .success(Elements.point(app, x, y))
         }
         guard let locator = request["locator"] as? [String: Any] else { return .failure(.invalid("Missing target")) }
+        let deadline = Date(timeIntervalSinceNow: timeout)
         switch Elements.resolve(app, locator, wait: timeout) {
         case .success(let element):
+            while !element.isHittable && Date() < deadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+            }
             guard element.isHittable else { return .failure(.invalid("The matched element is not hittable")) }
             return .success(element.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)))
         case .failure(let error):
@@ -186,6 +196,7 @@ private struct Operations {
         switch target() {
         case .success(let point):
             point.tap()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
             return ["tapped": true]
         case .failure(let error):
             return ["error": error.message]
@@ -194,25 +205,39 @@ private struct Operations {
 
     private func type() -> [String: Any] {
         guard let text = request["text"] as? String else { return ["error": "Missing text"] }
-        if request["locator"] != nil || request["x"] != nil {
-            // Tap the trailing edge so the caret lands after the existing text.
-            switch target(dx: 0.97) {
+        let clear = request["clear"] as? Bool == true
+        let submit = request["submit"] as? Bool == true
+        let hasTarget = request["locator"] != nil || request["x"] != nil
+        if hasTarget {
+            // Tap center when clearing, else near the trailing edge so the caret lands after existing text.
+            switch target(dx: clear ? 0.5 : 0.92) {
             case .success(let point): point.tap()
             case .failure(let error): return ["error": error.message]
             }
         }
         let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
-        guard focused.waitForExistence(timeout: 2) else { return ["error": "No element has keyboard focus"] }
-        if request["clear"] as? Bool == true {
+        if !focused.waitForExistence(timeout: hasTarget ? 0.6 : 2.0) {
+            if hasTarget, case .success(let point) = target(dx: 0.5) {
+                point.tap()
+            }
+            guard focused.waitForExistence(timeout: 1.5) else {
+                return ["error": "No element has keyboard focus"]
+            }
+        }
+        if clear {
             // Deletes run backwards from the caret; retry from the trailing edge if text remains.
             for _ in 0..<3 {
                 guard let current = focused.value as? String, !current.isEmpty,
                       current != focused.placeholderValue else { break }
-                focused.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+                focused.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
                 focused.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
             }
         }
-        focused.typeText(text + (request["submit"] as? Bool == true ? "\n" : ""))
+        let payload = text + (submit ? "\n" : "")
+        if !payload.isEmpty {
+            focused.typeText(payload)
+        }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.06))
         return ["typed": true, "value": focused.value as? String ?? ""]
     }
 
@@ -267,6 +292,10 @@ private enum LocateError: Error {
 
 @MainActor
 private enum Elements {
+    static let textInputs: Set<XCUIElement.ElementType> = [
+        .textField, .secureTextField, .searchField, .textView,
+    ]
+
     static let interactive: Set<XCUIElement.ElementType> = [
         .button, .link, .textField, .secureTextField, .searchField, .textView, .switch, .toggle,
         .slider, .stepper, .segmentedControl, .picker, .pickerWheel, .tab, .menuItem, .checkBox,
@@ -288,26 +317,33 @@ private enum Elements {
 
     static func name(_ type: XCUIElement.ElementType) -> String { names[type] ?? "other" }
 
-    /// A snapshot taken once two consecutive ones agree (at most ~1.5 s), so
-    /// a transition still animating is not reported half-drawn.
-    static func settledSnapshot(_ app: XCUIApplication) -> (XCUIElementSnapshot, [XCUIElementSnapshot])? {
-        func flatten(_ root: XCUIElementSnapshot) -> [XCUIElementSnapshot] {
-            var all: [XCUIElementSnapshot] = []
-            func walk(_ node: XCUIElementSnapshot) {
-                all.append(node)
-                node.children.forEach(walk)
-            }
-            walk(root)
-            return all
+    static func flatten(_ root: XCUIElementSnapshot) -> [XCUIElementSnapshot] {
+        var all: [XCUIElementSnapshot] = []
+        func walk(_ node: XCUIElementSnapshot) {
+            all.append(node)
+            node.children.forEach(walk)
         }
+        walk(root)
+        return all
+    }
+
+    /// A single snapshot when the screen is already idle.
+    static func singleSnapshot(_ app: XCUIApplication) -> (XCUIElementSnapshot, [XCUIElementSnapshot])? {
+        guard let root = try? app.snapshot() else { return nil }
+        return (root, flatten(root))
+    }
+
+    /// A snapshot taken once two consecutive ones agree (at most ~0.8 s), so
+    /// a transition still animating right after an action is not reported half-drawn.
+    static func settledSnapshot(_ app: XCUIApplication) -> (XCUIElementSnapshot, [XCUIElementSnapshot])? {
         func signature(_ nodes: [XCUIElementSnapshot]) -> [String] {
             nodes.map { "\($0.elementType.rawValue)|\($0.label)|\($0.frame)" }
         }
-        let deadline = Date(timeIntervalSinceNow: 1.5)
+        let deadline = Date(timeIntervalSinceNow: 0.8)
         guard var root = try? app.snapshot() else { return nil }
         var nodes = flatten(root)
         while Date() < deadline {
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.12))
             guard let next = try? app.snapshot() else { break }
             let nextNodes = flatten(next)
             let stable = signature(nextNodes) == signature(nodes)
@@ -320,18 +356,21 @@ private enum Elements {
     /// The largest on-screen scroll container, so a drag does not start on a card or button.
     static func largestScrollable(_ app: XCUIApplication) -> XCUIElement? {
         guard let root = try? app.snapshot() else { return nil }
-        var best: (area: CGFloat, type: XCUIElement.ElementType, frame: CGRect)?
+        var best: (area: CGFloat, type: XCUIElement.ElementType, index: Int)?
+        var counts: [XCUIElement.ElementType: Int] = [:]
         func walk(_ node: XCUIElementSnapshot) {
             if [.scrollView, .table, .collectionView, .webView].contains(node.elementType) {
+                let idx = counts[node.elementType, default: 0]
+                counts[node.elementType] = idx + 1
                 let visible = node.frame.intersection(root.frame)
                 let area = visible.isNull ? 0 : visible.width * visible.height
-                if area > (best?.area ?? 0) { best = (area, node.elementType, node.frame) }
+                if area > (best?.area ?? 0) { best = (area, node.elementType, idx) }
             }
             node.children.forEach(walk)
         }
         walk(root)
         guard let best else { return nil }
-        return app.descendants(matching: best.type).allElementsBoundByIndex.first { $0.frame == best.frame }
+        return app.descendants(matching: best.type).element(boundBy: best.index)
     }
 
     static func type(named name: String) -> XCUIElement.ElementType? {
@@ -380,10 +419,22 @@ private enum Elements {
             let element = query.element(boundBy: index)
             return element.waitForExistence(timeout: wait) ? .success(element) : .failure(.missing)
         }
-        if wait > 0 { _ = query.firstMatch.waitForExistence(timeout: wait) }
-        switch query.count {
+        var count = query.count
+        if count == 0 && wait > 0 {
+            if query.firstMatch.waitForExistence(timeout: wait) {
+                count = query.count
+            }
+        }
+        if count > 1 && wait > 0 {
+            let settleDeadline = Date(timeIntervalSinceNow: min(wait, 0.4))
+            while count > 1 && Date() < settleDeadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+                count = query.count
+            }
+        }
+        switch count {
         case 0: return .failure(.missing)
-        case 1: return .success(query.element)
+        case 1: return .success(query.firstMatch)
         case let count: return .failure(.ambiguous(count))
         }
     }
