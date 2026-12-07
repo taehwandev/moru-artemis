@@ -16,7 +16,8 @@
 		10000000000000000000000A = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (10000000000000000000000C); runOnlyForDeploymentPostprocessing = 0; };
 		10000000000000000000000B = {isa = XCBuildConfiguration; buildSettings = {
 			GENERATE_INFOPLIST_FILE = YES;
-			IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+			IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+			ALWAYS_SEARCH_USER_PATHS = NO;
 			PRODUCT_BUNDLE_IDENTIFIER = dev.moru.artemis.runner;
 			PRODUCT_NAME = "$(TARGET_NAME)";
 			SDKROOT = iphoneos;

@@ -5,27 +5,22 @@ import Foundation
 import XCTest
 
 final class ArtemisRunner: XCTestCase {
-    private struct Request: Decodable {
-        let operation: String
-        let bundle: String
-        let identifier: String
-        let timeoutMs: Int
-    }
-
-    private static let idleLimit: TimeInterval = 90
+    private var issue: String?
 
     @MainActor
     func testServe() throws {
-        continueAfterFailure = false
+        // Interaction failures are reported to the host instead of ending the session.
+        continueAfterFailure = true
         let environment = ProcessInfo.processInfo.environment
         let session = try XCTUnwrap(environment["ARTEMIS_SESSION"].flatMap(UUID.init(uuidString:)))
         let port = try XCTUnwrap(environment["ARTEMIS_PORT"].flatMap(UInt16.init))
-        let listener = try Self.listen(port: port, loopbackOnly: environment["ARTEMIS_BIND"] != "any")
+        let idle = environment["ARTEMIS_IDLE_SECS"].flatMap(Double.init) ?? 600
+        let listener = try Socket.listen(port: port, loopbackOnly: environment["ARTEMIS_BIND"] != "any")
         defer { close(listener) }
 
         let started = ProcessInfo.processInfo.systemUptime
-        while ProcessInfo.processInfo.systemUptime - started < Self.idleLimit {
-            guard Self.wait(listener, ms: 250) else { continue }
+        while ProcessInfo.processInfo.systemUptime - started < idle {
+            guard Socket.wait(listener, ms: 250) else { continue }
             let client = accept(listener, nil, nil)
             guard client >= 0 else { continue }
             var lines = LineReader(fd: client)
@@ -33,63 +28,329 @@ final class ArtemisRunner: XCTestCase {
                 close(client)
                 continue
             }
-            serve(client, &lines)
+            while let text = lines.next(timeoutMs: Int(idle * 1_000)) {
+                guard var data = try? JSONSerialization.data(withJSONObject: respond(to: text)) else { break }
+                data.append(0x0A)
+                guard Socket.send(client, data) else { break }
+            }
             close(client)
-            // The authenticated host closed or idled out: end this session.
             return
         }
     }
 
+    override func record(_ issue: XCTIssue) {
+        self.issue = issue.compactDescription
+    }
+
     @MainActor
-    private func serve(_ client: Int32, _ lines: inout LineReader) {
-        while let text = lines.next(timeoutMs: Int(Self.idleLimit * 1_000)) {
-            let response: [String: Any]
-            if let request = try? JSONDecoder().decode(Request.self, from: Data(text.utf8)) {
-                response = handle(request)
+    private func respond(to text: String) -> [String: Any] {
+        guard let data = text.data(using: .utf8),
+              let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let bundle = request["bundle"] as? String
+        else { return ["error": "Malformed runner request"] }
+        issue = nil
+        let app = XCUIApplication(bundleIdentifier: bundle)
+        // Target the requested app even when it is in the background.
+        if request["op"] as? String != "press", app.state != .runningForeground {
+            app.activate()
+        }
+        var response = Operations(app: app, request: request).run()
+        if let issue, response["error"] == nil {
+            response = ["error": issue]
+        }
+        return response
+    }
+}
+
+/// One host request against one app.
+@MainActor
+private struct Operations {
+    let app: XCUIApplication
+    let request: [String: Any]
+
+    private var timeout: TimeInterval { Double(request["timeoutMs"] as? Int ?? 0) / 1_000 }
+
+    func run() -> [String: Any] {
+        switch request["op"] as? String {
+        case "snapshot": return snapshot()
+        case "query": return query()
+        case "tap": return tap()
+        case "type": return type()
+        case "scroll": return scroll()
+        case "press": return press()
+        default: return ["error": "Unknown runner operation"]
+        }
+    }
+
+    private func snapshot() -> [String: Any] {
+        guard let root = try? app.snapshot() else { return ["error": "Could not snapshot the app"] }
+        let window = root.frame
+        var all: [XCUIElementSnapshot] = []
+        func walk(_ node: XCUIElementSnapshot) {
+            all.append(node)
+            node.children.forEach(walk)
+        }
+        walk(root)
+        let full = request["full"] as? Bool ?? false
+        let shown = all.filter { node in
+            node.frame.width > 0 && node.frame.height > 0 && node.frame.intersects(window)
+                && (full || Elements.interactive.contains(node.elementType))
+        }
+        // An unnamed container (often a table cell) adds nothing when a listed control sits inside it.
+        let visible = full ? shown : shown.filter { node in
+            let named = !node.label.isEmpty || !node.identifier.isEmpty || !((node.value as? String) ?? "").isEmpty
+            return named || !shown.contains { other in
+                other !== node && node.frame.contains(other.frame)
+                    && (!other.label.isEmpty || !other.identifier.isEmpty)
+            }
+        }
+        // Index each node among all nodes its fallback locator would query, in snapshot order.
+        func key(_ node: XCUIElementSnapshot) -> String {
+            node.label.isEmpty ? Elements.name(node.elementType) : "\(Elements.name(node.elementType))|\(node.label)"
+        }
+        var counts: [String: Int] = [:]
+        var indexes: [ObjectIdentifier: Int] = [:]
+        for node in all {
+            let k = key(node)
+            indexes[ObjectIdentifier(node as AnyObject)] = counts[k, default: 0]
+            counts[k, default: 0] += 1
+        }
+        let identifiers = Dictionary(grouping: all.map(\.identifier).filter { !$0.isEmpty }, by: { $0 })
+        let elements: [[String: Any]] = visible.map { node in
+            let type = Elements.name(node.elementType)
+            var locator: [String: Any] = ["type": type]
+            if !node.identifier.isEmpty, identifiers[node.identifier]?.count == 1 {
+                locator = ["id": node.identifier]
             } else {
-                response = ["error": "Malformed runner request"]
+                if !node.label.isEmpty { locator["text"] = node.label }
+                if counts[key(node), default: 0] > 1 {
+                    locator["index"] = indexes[ObjectIdentifier(node as AnyObject)] ?? 0
+                }
             }
-            guard var data = try? JSONSerialization.data(withJSONObject: response) else { return }
-            data.append(0x0A)
-            guard Self.send(client, data) else { return }
+            var element: [String: Any] = [
+                "type": type, "frame": Elements.frame(node.frame), "enabled": node.isEnabled,
+                "locator": locator,
+            ]
+            if !node.identifier.isEmpty { element["id"] = node.identifier }
+            if !node.label.isEmpty { element["label"] = node.label }
+            if let value = node.value as? String, !value.isEmpty { element["value"] = value }
+            if node.hasFocus { element["focused"] = true }
+            if node.isSelected { element["selected"] = true }
+            return element
+        }
+        return ["elements": elements, "screen": Elements.frame(window)]
+    }
+
+    private func query() -> [String: Any] {
+        guard let locator = request["locator"] as? [String: Any] else { return ["error": "Missing locator"] }
+        let state = request["state"] as? String ?? "present"
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while true {
+            let found = Elements.resolve(app, locator)
+            let element = try? found.get()
+            let done = state == "absent" ? element == nil : element != nil
+            if done || Date() >= deadline {
+                guard let element else {
+                    if case .failure(.ambiguous(let count)) = found {
+                        return ["error": "Locator matches \(count) elements; add index or use a ref"]
+                    }
+                    return ["found": false]
+                }
+                return ["found": true, "element": Elements.describe(element)]
+            }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
         }
     }
 
-    @MainActor
-    private func handle(_ request: Request) -> [String: Any] {
-        let app = XCUIApplication(bundleIdentifier: request.bundle)
-        guard app.state == .runningForeground else {
-            return ["error": "Launch the requested app and keep it in the foreground"]
+    private func target() -> Result<XCUICoordinate, LocateError> {
+        if let x = request["x"] as? Double, let y = request["y"] as? Double {
+            return .success(Elements.point(app, x, y))
         }
-        let query = app.descendants(matching: .any).matching(
-            NSPredicate(format: "identifier == %@", request.identifier)
-        )
-        if request.operation == "ios_wait_for_element", request.timeoutMs > 0,
-           !query.firstMatch.waitForExistence(timeout: Double(request.timeoutMs) / 1_000) {
-            return ["found": false, "accessibility_id": request.identifier]
+        guard let locator = request["locator"] as? [String: Any] else { return .failure(.invalid("Missing target")) }
+        switch Elements.resolve(app, locator, wait: timeout) {
+        case .success(let element):
+            guard element.isHittable else { return .failure(.invalid("The matched element is not hittable")) }
+            return .success(element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)))
+        case .failure(let error):
+            return .failure(error)
         }
+    }
 
+    private func tap() -> [String: Any] {
+        switch target() {
+        case .success(let point):
+            point.tap()
+            return ["tapped": true]
+        case .failure(let error):
+            return ["error": error.message]
+        }
+    }
+
+    private func type() -> [String: Any] {
+        guard let text = request["text"] as? String else { return ["error": "Missing text"] }
+        if request["locator"] != nil || request["x"] != nil {
+            switch target() {
+            case .success(let point): point.tap()
+            case .failure(let error): return ["error": error.message]
+            }
+        }
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
+        guard focused.waitForExistence(timeout: 2) else { return ["error": "No element has keyboard focus"] }
+        if request["clear"] as? Bool == true, let current = focused.value as? String, !current.isEmpty,
+           current != focused.placeholderValue {
+            focused.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+        }
+        focused.typeText(text + (request["submit"] as? Bool == true ? "\n" : ""))
+        return ["typed": true, "value": focused.value as? String ?? ""]
+    }
+
+    private func scroll() -> [String: Any] {
+        if let from = request["from"] as? [Double], let to = request["to"] as? [Double],
+           from.count == 2, to.count == 2 {
+            Elements.point(app, from[0], from[1]).press(forDuration: 0.05, thenDragTo: Elements.point(app, to[0], to[1]))
+            return ["scrolled": true]
+        }
+        var element: XCUIElement = app
+        if let locator = request["locator"] as? [String: Any] {
+            switch Elements.resolve(app, locator, wait: timeout) {
+            case .success(let match): element = match
+            case .failure(let error): return ["error": error.message]
+            }
+        }
+        // `direction` is where the content moves into view: "down" drags the finger up.
+        let (start, end): (CGVector, CGVector)
+        switch request["direction"] as? String {
+        case "down": (start, end) = (CGVector(dx: 0.5, dy: 0.75), CGVector(dx: 0.5, dy: 0.25))
+        case "up": (start, end) = (CGVector(dx: 0.5, dy: 0.25), CGVector(dx: 0.5, dy: 0.75))
+        case "right": (start, end) = (CGVector(dx: 0.8, dy: 0.5), CGVector(dx: 0.2, dy: 0.5))
+        case "left": (start, end) = (CGVector(dx: 0.2, dy: 0.5), CGVector(dx: 0.8, dy: 0.5))
+        default: return ["error": "direction must be up, down, left or right"]
+        }
+        element.coordinate(withNormalizedOffset: start)
+            .press(forDuration: 0.05, thenDragTo: element.coordinate(withNormalizedOffset: end))
+        return ["scrolled": true]
+    }
+
+    private func press() -> [String: Any] {
+        switch request["key"] as? String {
+        case "home": XCUIDevice.shared.press(.home)
+        case "enter": app.typeText("\n")
+        default: return ["error": "iOS supports the home and enter keys"]
+        }
+        return ["pressed": true]
+    }
+}
+
+private enum LocateError: Error {
+    case missing, ambiguous(Int), invalid(String)
+
+    var message: String {
+        switch self {
+        case .missing: return "No element matches the target"
+        case .ambiguous(let count): return "Target matches \(count) elements; add index or use a ref"
+        case .invalid(let reason): return reason
+        }
+    }
+}
+
+@MainActor
+private enum Elements {
+    static let interactive: Set<XCUIElement.ElementType> = [
+        .button, .link, .textField, .secureTextField, .searchField, .textView, .switch, .toggle,
+        .slider, .stepper, .segmentedControl, .picker, .pickerWheel, .tab, .menuItem, .checkBox,
+        .radioButton, .cell, .key, .incrementArrow, .decrementArrow, .popUpButton, .menuButton,
+    ]
+
+    private static let names: [XCUIElement.ElementType: String] = [
+        .button: "button", .link: "link", .textField: "textfield", .secureTextField: "securefield",
+        .searchField: "searchfield", .textView: "textview", .switch: "switch", .toggle: "toggle",
+        .slider: "slider", .stepper: "stepper", .segmentedControl: "segmented", .picker: "picker",
+        .pickerWheel: "pickerwheel", .tab: "tab", .menuItem: "menuitem", .checkBox: "checkbox",
+        .radioButton: "radio", .cell: "cell", .key: "key", .staticText: "text", .image: "image",
+        .navigationBar: "navbar", .tabBar: "tabbar", .scrollView: "scrollview", .table: "table",
+        .collectionView: "collection", .window: "window", .alert: "alert", .sheet: "sheet",
+        .toolbar: "toolbar", .other: "other", .application: "app", .webView: "webview",
+        .popUpButton: "popup", .menuButton: "menubutton", .incrementArrow: "increment",
+        .decrementArrow: "decrement", .icon: "icon",
+    ]
+
+    static func name(_ type: XCUIElement.ElementType) -> String { names[type] ?? "other" }
+
+    static func type(named name: String) -> XCUIElement.ElementType? {
+        names.first { $0.value == name }?.key
+    }
+
+    static func frame(_ rect: CGRect) -> [Int] {
+        [Int(rect.minX.rounded()), Int(rect.minY.rounded()), Int(rect.width.rounded()), Int(rect.height.rounded())]
+    }
+
+    static func point(_ app: XCUIApplication, _ x: Double, _ y: Double) -> XCUICoordinate {
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
+    }
+
+    static func describe(_ element: XCUIElement) -> [String: Any] {
+        var out: [String: Any] = [
+            "type": name(element.elementType), "frame": frame(element.frame),
+            "enabled": element.isEnabled, "hittable": element.isHittable,
+        ]
+        if !element.identifier.isEmpty { out["id"] = element.identifier }
+        if !element.label.isEmpty { out["label"] = element.label }
+        if let value = element.value as? String, !value.isEmpty { out["value"] = value }
+        return out
+    }
+
+    /// Resolve a locator `{id?, text?, predicate?, type?, index?}` to exactly one element.
+    static func resolve(_ app: XCUIApplication, _ locator: [String: Any], wait: TimeInterval = 0)
+        -> Result<XCUIElement, LocateError> {
+        var base = app.descendants(matching: .any)
+        if let typeName = locator["type"] as? String {
+            guard let type = type(named: typeName) else { return .failure(.invalid("Unknown element type \(typeName)")) }
+            base = app.descendants(matching: type)
+        }
+        var query = base
+        if let id = locator["id"] as? String {
+            query = query.matching(NSPredicate(format: "identifier == %@", id))
+        }
+        if let text = locator["text"] as? String {
+            query = query.matching(NSPredicate(format: "label == %@ OR value == %@", text, text))
+        }
+        if let format = locator["predicate"] as? String {
+            guard Predicates.isSafe(format) else { return .failure(.invalid("Unsupported predicate")) }
+            query = query.matching(NSPredicate(format: format))
+        }
+        if let index = locator["index"] as? Int {
+            let element = query.element(boundBy: index)
+            return element.waitForExistence(timeout: wait) ? .success(element) : .failure(.missing)
+        }
+        if wait > 0 { _ = query.firstMatch.waitForExistence(timeout: wait) }
         switch query.count {
-        case 0:
-            if request.operation == "ios_tap_element" {
-                return ["error": "Accessibility identifier was not found"]
-            }
-            return ["found": false, "accessibility_id": request.identifier]
-        case 1:
-            let element = query.element
-            let hittable = element.isHittable
-            if request.operation == "ios_tap_element" {
-                guard hittable else { return ["error": "The matched element is not hittable"] }
-                element.tap()
-                return ["tapped": true, "accessibility_id": request.identifier]
-            }
-            return ["found": true, "accessibility_id": request.identifier, "hittable": hittable]
-        default:
-            return ["error": "Accessibility identifier matches multiple elements"]
+        case 0: return .failure(.missing)
+        case 1: return .success(query.element)
+        case let count: return .failure(.ambiguous(count))
         }
     }
+}
 
-    private static func listen(port: UInt16, loopbackOnly: Bool) throws -> Int32 {
+/// NSPredicate(format:) raises an uncatchable Objective-C exception on bad input,
+/// which would end the session, so only a conservative grammar is accepted.
+private enum Predicates {
+    private static let keys = ["identifier", "label", "value", "placeholderValue", "title", "elementType",
+                               "isEnabled", "isSelected", "hasFocus"]
+
+    static func isSafe(_ format: String) -> Bool {
+        let pattern = #"^\s*(NOT\s+)?(\w+)\s+(==|!=|BEGINSWITH|ENDSWITH|CONTAINS|LIKE|MATCHES)(\[c?d?\])?\s+('[^'%\\]*'|"[^"%\\]*"|\d+|true|false)\s*((AND|OR|&&|\|\|)\s*(NOT\s+)?(\w+)\s+(==|!=|BEGINSWITH|ENDSWITH|CONTAINS|LIKE|MATCHES)(\[c?d?\])?\s+('[^'%\\]*'|"[^"%\\]*"|\d+|true|false)\s*)*$"#
+        guard format.range(of: pattern, options: .regularExpression) != nil else { return false }
+        let words = format.split(whereSeparator: { !$0.isLetter }).map(String.init)
+        let operators: Set<String> = ["NOT", "AND", "OR", "BEGINSWITH", "ENDSWITH", "CONTAINS", "LIKE", "MATCHES",
+                                      "true", "false", "c", "d"]
+        let quoted = format.replacingOccurrences(of: #"'[^']*'|"[^"]*""#, with: "", options: .regularExpression)
+        return quoted.split(whereSeparator: { !$0.isLetter }).map(String.init)
+            .allSatisfy { keys.contains($0) || operators.contains($0) } && !words.isEmpty
+    }
+}
+
+private enum Socket {
+    static func listen(port: UInt16, loopbackOnly: Bool) throws -> Int32 {
         let fd = socket(AF_INET6, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         var on: Int32 = 1
@@ -112,12 +373,12 @@ final class ArtemisRunner: XCTestCase {
         return fd
     }
 
-    fileprivate static func wait(_ fd: Int32, ms: Int) -> Bool {
+    static func wait(_ fd: Int32, ms: Int) -> Bool {
         var entry = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         return poll(&entry, 1, Int32(ms)) > 0
     }
 
-    private static func send(_ fd: Int32, _ data: Data) -> Bool {
+    static func send(_ fd: Int32, _ data: Data) -> Bool {
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return true }
             var offset = 0
@@ -149,7 +410,7 @@ private struct LineReader {
             }
             if buffer.count > 64 * 1024 { return nil }
             let remaining = Int((deadline - ProcessInfo.processInfo.systemUptime) * 1_000)
-            guard remaining > 0, ArtemisRunner.wait(fd, ms: remaining) else { return nil }
+            guard remaining > 0, Socket.wait(fd, ms: remaining) else { return nil }
             let count = read(fd, &chunk, chunk.count)
             guard count > 0 else { return nil }
             buffer.append(chunk, count: count)
