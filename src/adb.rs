@@ -646,13 +646,13 @@ fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
 
 /// Returns true when `adb shell input text` cannot transmit `text` faithfully
 /// (any non-ASCII code point such as Hangul, or control characters like newline).
-pub fn needs_unicode_input(text: &str) -> bool {
+fn needs_unicode_input(text: &str) -> bool {
     !text.is_ascii() || text.chars().any(|c| c.is_control())
 }
 
 /// Base64-encode UTF-8 text so it passes cleanly through `adb shell` to the
 /// on-device clipboard helper with no shell-quoting edge cases.
-pub fn encode_clipboard_payload(text: &str) -> String {
+fn encode_clipboard_payload(text: &str) -> String {
     BASE64.encode(text.as_bytes())
 }
 
