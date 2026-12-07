@@ -14,11 +14,15 @@ use crate::elements::{
 use crate::perf::{perf_frame_stats, record_frames};
 use crate::power::{PowerGuard, ScreenOffTool};
 
+#[path = "ios/mod.rs"]
+mod ios;
+
 #[derive(Clone)]
 pub struct McpServer {
     adb: AdbClient,
     comparison: ComparisonStore,
     power: PowerGuard,
+    ios: ios::Simulator,
 }
 
 impl Default for McpServer {
@@ -33,11 +37,13 @@ impl McpServer {
             adb: AdbClient::new(),
             comparison: ComparisonStore::new(),
             power: PowerGuard::new(),
+            ios: ios::Simulator::default(),
         }
     }
 
-    /// Restore every device left in screen-off mode; call once on shutdown.
+    /// Stop the iOS runner and restore devices left in screen-off mode.
     pub async fn shutdown(&self) {
+        self.ios.shutdown().await;
         self.power.restore_all(&self.adb).await;
     }
 
@@ -116,6 +122,9 @@ impl McpServer {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<Value, String> {
+        if ios::Simulator::handles(name) {
+            return self.ios.call(name, args).await;
+        }
         if name == ScreenOffTool::NAME {
             let res = ScreenOffTool::call(&self.power, &self.adb, args).await?;
             return Ok(json_result(&res));
@@ -333,6 +342,7 @@ fn all_tool_definitions() -> Value {
     let mut tools = tool_definitions();
     if let Some(list) = tools.as_array_mut() {
         list.push(ScreenOffTool::definition());
+        list.extend(ios::Simulator::definitions());
     }
     tools
 }
@@ -706,7 +716,15 @@ mod tests {
             .await
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 24);
+        let ios_tap = tools
+            .iter()
+            .find(|t| t["name"] == "ios_tap_element")
+            .unwrap();
+        assert_eq!(
+            ios_tap["inputSchema"]["required"],
+            json!(["simulator_udid", "bundle_id", "accessibility_id"])
+        );
         assert!(tools.iter().any(|t| t["name"] == ScreenOffTool::NAME));
     }
 }

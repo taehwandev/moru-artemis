@@ -1,4 +1,4 @@
-# moru-artemis: host-driven Android MCP (Rust)
+# moru-artemis: host-driven mobile MCP (Rust)
 
 This repository is an independent Apache-2.0 fork of [Google's Artemis](https://github.com/google/artemis),
 rewritten in Rust as a standalone host-driven stdio MCP server. It is not maintained,
@@ -89,3 +89,39 @@ dismisses the lock screen. On a secure device the power button usually locks
 immediately, so waking after it returns that error; a screen-timeout sleep is
 woken and continues while the device's lock delay has not elapsed. The check is
 cached for one second per device.
+
+## iOS Simulator
+
+Use macOS with full Xcode selected and an installed iOS Simulator runtime. Keep
+the source checkout available to the server so it can build the bundled XCTest
+runner on the first accessibility call. A relocated installation can set
+`ARTEMIS_IOS_RUNNER_PROJECT` to the absolute path of `ios/ArtemisRunner.xcodeproj`.
+
+Call `ios_devices`, boot the chosen Simulator, and install the target app
+before calling the other tools. Every device operation takes the full
+`simulator_udid` from that list. The app needs to be in the foreground for
+accessibility operations. Use app-authored accessibility identifiers, for
+example SwiftUI `.accessibilityIdentifier("continue")`.
+
+| Tool | Additional arguments | Result |
+| --- | --- | --- |
+| `ios_devices` | None | Available iOS Simulators with UDID and state |
+| `ios_launch_app` | `bundle_id` | The launched app and Simulator |
+| `ios_screenshot` | None | PNG MCP image |
+| `ios_find_element` | `bundle_id`, `accessibility_id` | `found` and, for a match, `hittable` |
+| `ios_tap_element` | `bundle_id`, `accessibility_id` | `tapped` for one hittable match |
+| `ios_wait_for_element` | `bundle_id`, `accessibility_id`, optional `timeout_ms` | `found` within the requested presence wait |
+
+Waits default to 3,000 ms and accept 0–10,000 ms. The wait applies to the
+element query after the runner starts. A missing element returns `found: false`
+for lookups and waits. Duplicate matches and non-hittable taps return tool errors.
+
+The server keeps one XCUITest session warm for repeated calls to the same
+Simulator. Element calls verify that the Simulator is booted when starting
+the runner. Switching Simulator or leaving the runner idle for 90 seconds starts
+a new session on the next accessibility call. XCUITest evaluates the targeted
+query in-process. Screenshot capture is a separate tool. A timed-out tap is
+never automatically replayed. The runner starts on a booted Simulator, writes
+temporary build logs on the host, and may remain installed as a test runner app.
+The iOS tools support Simulator runtimes only. The Android tools retain their
+existing names and ADB arguments.
