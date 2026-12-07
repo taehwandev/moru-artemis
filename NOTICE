@@ -6,6 +6,12 @@ This product is an independent fork of Artemis
 sponsored by Google. Artemis is Copyright 2026 Google LLC and is licensed under
 the Apache License, Version 2.0; see LICENSE.
 
+The screen-off (panel power) helper in android/panel-helper follows the
+technique used by scrcpy (https://github.com/Genymobile/scrcpy), Copyright (C)
+2018 Genymobile and Copyright (C) 2018-2026 Romain Vimont, licensed under the
+Apache License, Version 2.0. The helper is an independent reflection-only
+implementation; no scrcpy source file is included.
+
 Artemis in turn derives parts of its device layer from Mobile-Use by Minitap,
 Inc. The upstream NOTICE for that work is reproduced below, as Apache License
 2.0 section 4(d) requires a derivative work to carry it. Minitap's attribution

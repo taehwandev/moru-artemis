@@ -31,9 +31,20 @@ Configure your MCP host to run the compiled binary over `stdio`:
 
 See [MORU-MCP.md](MORU-MCP.md) for the full tool reference and host contract.
 
+### Screen-off mode
+
+`screen_off_mode` (`enabled: true|false`) turns only the phone's display panel off
+while the device stays awake, as Android Studio Running Devices and scrcpy
+`--turn-screen-off` do; screenshots, the UI hierarchy and input keep working.
+Every device tool also wakes a sleeping device first and returns a clear error
+when the lock screen is showing (it never enters credentials). The panel is
+restored when the mode is turned off or the server exits. The on-device helper is
+rebuilt with `android/panel-helper/build.sh` (JDK + Android build-tools `d8`).
+
 ## License and Attribution
 
 `moru-artemis` is licensed under the Apache License 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
 - It is an independent fork of [Artemis](https://github.com/google/artemis) (Copyright 2026 Google LLC, Apache-2.0), rewritten in Rust. It is not maintained, endorsed, or sponsored by Google.
+- The screen-off helper follows the technique used by [scrcpy](https://github.com/Genymobile/scrcpy) (Apache-2.0); it is an independent implementation. See NOTICE.
 - Artemis derives parts of its device layer from [Mobile-Use](https://github.com/minitap-ai/mobile-use) by **Minitap, Inc.** (Apache-2.0). In line with Minitap's attribution request, this project credits Minitap, Inc. for that work.

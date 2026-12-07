@@ -53,3 +53,39 @@ Keep machine-specific paths and device serials out of committed configuration.
 | `scroll_to_element` | Bounded swipe loop until an exact selector appears |
 | `perf_frame_stats` | Read or reset `dumpsys gfxinfo` frame statistics |
 | `record_frames` | Record screen via `screenrecord` + `ffmpeg` and return a PNG contact sheet |
+
+### Device power tools
+| Tool | Purpose |
+| --- | --- |
+| `screen_off_mode` | `enabled: true` turns only the display panel off while the device stays awake; `enabled: false` restores it; omit `enabled` to read `{screen_off_mode, panel, wakefulness, keyguard_locked}` |
+
+#### Screen-off (panel-off) mode
+
+Like Android Studio *Running Devices* mirroring or scrcpy `--turn-screen-off`, the
+device stays `Awake` and only the panel is powered down, so `screenshot`,
+`hierarchy`, `tap`, `swipe`, text input and the other tools keep working on the
+real UI. `moru-artemis` pushes a small reflection-only dex helper
+(`assets/moru-panel-helper.jar`, source in `android/panel-helper`) to
+`/data/local/tmp` and runs it with `app_process`; it calls
+`SurfaceControl.setDisplayPowerMode` on the physical display tokens (Android 14+
+reads them from `DisplayControl`). `cmd display power-off` is not used because it
+stops composition and screenshots turn black.
+
+- While the mode is on, `stay_on_while_plugged_in` is set to keep the device
+  awake on power (only when it was `0`; the original value is restored).
+- Disabling the mode, closing stdin, or `SIGINT`/`SIGTERM` restores the panel to
+  the state the system wants. A crash or `SIGKILL` leaves the panel off until the
+  next sleep/wake or power-button press.
+
+#### Wake before every device tool
+
+Every device tool (all except `devices` and `screen_off_mode`) first reads
+`dumpsys power` (`mWakefulness`) and the keyguard state. An `Asleep`, `Dozing`
+or `Dreaming` device is woken with `KEYCODE_WAKEUP`; in screen-off mode the panel
+is powered down again after the wake (it lights briefly while the system wakes).
+If the lock screen is showing, the tool returns an error asking for a manual
+unlock. `moru-artemis` never enters a PIN, password or pattern and never
+dismisses the lock screen. On a secure device the power button usually locks
+immediately, so waking after it returns that error; a screen-timeout sleep is
+woken and continues while the device's lock delay has not elapsed. The check is
+cached for one second per device.
