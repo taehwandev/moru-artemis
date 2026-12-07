@@ -250,9 +250,9 @@ async fn type_text(
     aim: Option<&Aim>,
 ) -> Result<Value, String> {
     let text = args
-        .get("text")
+        .get("value")
         .and_then(Value::as_str)
-        .ok_or("text is required")?;
+        .ok_or("value is required")?;
     let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
     match ctx.platform {
         Platform::Android(serial) => {

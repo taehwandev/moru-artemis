@@ -100,17 +100,17 @@ pub(crate) fn definitions(names: &[&str]) -> Vec<Value> {
                 ),
                 "type" => tool(
                     name,
-                    &format!("Type text into the target, else the focused field. {TARGET}"),
-                    json!({"app": app, "text": {"type": "string"}, "clear": {"type": "boolean"},
+                    &format!("Type `value` into the target, else the focused field. {TARGET}"),
+                    json!({"app": app, "value": {"type": "string"}, "clear": {"type": "boolean"},
                         "submit": {"type": "boolean"}}),
-                    &["text"],
+                    &["value"],
                     true,
                 ),
                 "scroll" => tool(
                     name,
                     &format!(
                         "Scroll so content from `direction` comes into view, \
-                    inside the target if given; or drag from→to [x,y]. {TARGET}"
+                    inside the target or the largest scrollable area; or drag from→to [x,y]. {TARGET}"
                     ),
                     json!({"app": app, "direction": {"enum": ["up", "down", "left", "right"]},
                         "from": {"type": "array"}, "to": {"type": "array"}}),

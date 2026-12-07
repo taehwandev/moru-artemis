@@ -102,7 +102,13 @@ impl Android<'_> {
                     .ok_or_else(|| format!("No element matches {}", locator.describe()))?;
                 frame(el)
             }
-            None => [0, 0, w, h],
+            // The largest scrollable area, so the drag does not start on a card or button.
+            None => all
+                .iter()
+                .filter(|el| el.flag("scrollable") == Some(true))
+                .map(frame)
+                .max_by_key(|[_, _, fw, fh]| i64::from(*fw) * i64::from(*fh))
+                .unwrap_or([0, 0, w, h]),
         };
         let at = |fx: f64, fy: f64| {
             (
@@ -111,8 +117,8 @@ impl Android<'_> {
             )
         };
         let (from, to) = match direction {
-            "down" => (at(0.5, 0.75), at(0.5, 0.25)),
-            "up" => (at(0.5, 0.25), at(0.5, 0.75)),
+            "down" => (at(0.5, 0.7), at(0.5, 0.3)),
+            "up" => (at(0.5, 0.3), at(0.5, 0.7)),
             "right" => (at(0.8, 0.5), at(0.2, 0.5)),
             "left" => (at(0.2, 0.5), at(0.8, 0.5)),
             _ => return Err("direction must be up, down, left or right".into()),
@@ -214,7 +220,8 @@ fn labels(all: &[UiElement]) -> Vec<String> {
     all.iter()
         .map(|el| {
             let own = label(el);
-            if !own.is_empty() || !interactive(el) || kind(el) == "textfield" {
+            if !own.is_empty() || !interactive(el) || matches!(kind(el), "textfield" | "scrollview")
+            {
                 return own.to_string();
             }
             all.iter()
@@ -311,8 +318,16 @@ fn node(all: &[UiElement], merged: &[String], i: usize) -> Node {
             .rsplit_once(":id/")
             .map(|(_, s)| s.to_string())
             .unwrap_or(rid),
-        value: if field { el.get_str("text").unwrap_or("").into() } else { String::new() },
-        label: if field { el.get_str("content-desc").unwrap_or("").into() } else { label },
+        value: if field {
+            el.get_str("text").unwrap_or("").into()
+        } else {
+            String::new()
+        },
+        label: if field {
+            el.get_str("content-desc").unwrap_or("").into()
+        } else {
+            label
+        },
         frame: frame(el),
         enabled: el.flag("enabled") != Some(false),
         focused: el.flag("focused") == Some(true),
@@ -358,9 +373,18 @@ mod tests {
             .map(|i| node(&all, &merged, i))
             .collect();
         assert_eq!(nodes.len(), 5);
-        assert_eq!((nodes[4].label.as_str(), nodes[4].kind.as_str()), ("Next", "button"));
-        let next = Locator { text: Some("Next".into()), ..Locator::default() };
-        assert_eq!(resolve(&all, &next).unwrap().map(frame), Some([63, 2006, 954, 142]));
+        assert_eq!(
+            (nodes[4].label.as_str(), nodes[4].kind.as_str()),
+            ("Next", "button")
+        );
+        let next = Locator {
+            text: Some("Next".into()),
+            ..Locator::default()
+        };
+        assert_eq!(
+            resolve(&all, &next).unwrap().map(frame),
+            Some([63, 2006, 954, 142])
+        );
         assert_eq!(nodes[0].locator.resource_id.as_deref(), Some("app:id/send"));
         assert_eq!(nodes[0].id, "send");
         assert_eq!(
