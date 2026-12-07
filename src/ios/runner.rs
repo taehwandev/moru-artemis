@@ -151,6 +151,10 @@ impl Session {
             .env("TEST_RUNNER_ARTEMIS_PORT", port.to_string())
             .env("TEST_RUNNER_ARTEMIS_BIND", bind)
             .env("TEST_RUNNER_ARTEMIS_IDLE_SECS", idle_secs().to_string())
+            .env(
+                "TEST_RUNNER_ARTEMIS_QUIESCENCE",
+                std::env::var("ARTEMIS_IOS_QUIESCENCE").unwrap_or_default(),
+            )
             .stdout(output)
             .stderr(error_output)
             .kill_on_drop(true)

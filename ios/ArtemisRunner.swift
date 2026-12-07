@@ -2,6 +2,7 @@
 // connects over TCP (Simulator loopback or the CoreDevice tunnel), proves the
 // per-session token on the first line, then exchanges one JSON line per request.
 import Foundation
+import ObjectiveC
 import XCTest
 
 final class ArtemisRunner: XCTestCase {
@@ -15,6 +16,7 @@ final class ArtemisRunner: XCTestCase {
         let session = try XCTUnwrap(environment["ARTEMIS_SESSION"].flatMap(UUID.init(uuidString:)))
         let port = try XCTUnwrap(environment["ARTEMIS_PORT"].flatMap(UInt16.init))
         let idle = environment["ARTEMIS_IDLE_SECS"].flatMap(Double.init) ?? 600
+        if environment["ARTEMIS_QUIESCENCE"] != "wait" { Quiescence.skip() }
         let listener = try Socket.listen(port: port, loopbackOnly: environment["ARTEMIS_BIND"] != "any")
         defer { close(listener) }
 
@@ -55,6 +57,11 @@ final class ArtemisRunner: XCTestCase {
             app.activate()
         }
         var response = Operations(app: app, request: request).run()
+        // Actions return once the screen stops changing, so the next call sees the result.
+        if ["tap", "type", "scroll", "press"].contains(request["op"] as? String ?? ""),
+           response["error"] == nil {
+            _ = Elements.settledSnapshot(app)
+        }
         if let issue, response["error"] == nil {
             response = ["error": issue]
         }
@@ -83,23 +90,21 @@ private struct Operations {
     }
 
     private func snapshot() -> [String: Any] {
-        guard let root = try? app.snapshot() else { return ["error": "Could not snapshot the app"] }
-        let window = root.frame
-        var all: [XCUIElementSnapshot] = []
-        func walk(_ node: XCUIElementSnapshot) {
-            all.append(node)
-            node.children.forEach(walk)
+        guard let (root, all) = Elements.settledSnapshot(app) else {
+            return ["error": "Could not snapshot the app"]
         }
-        walk(root)
+        let window = root.frame
         let full = request["full"] as? Bool ?? false
         let shown = all.filter { node in
             node.frame.width > 0 && node.frame.height > 0 && node.frame.intersects(window)
                 && (full || Elements.interactive.contains(node.elementType))
         }
         // An unnamed container (often a table cell) adds nothing when a listed control sits inside it.
-        let visible = full ? shown : shown.filter { node in
+        var seenNodes = Set<String>()
+        let unique = shown.filter { seenNodes.insert("\($0.elementType.rawValue)|\($0.label)|\($0.identifier)|\($0.frame)").inserted }
+        let visible = full ? unique : unique.filter { node in
             let named = !node.label.isEmpty || !node.identifier.isEmpty || !((node.value as? String) ?? "").isEmpty
-            return named || !shown.contains { other in
+            return named || !unique.contains { other in
                 other !== node && node.frame.contains(other.frame)
                     && (!other.label.isEmpty || !other.identifier.isEmpty)
             }
@@ -210,7 +215,7 @@ private struct Operations {
             Elements.point(app, from[0], from[1]).press(forDuration: 0.05, thenDragTo: Elements.point(app, to[0], to[1]))
             return ["scrolled": true]
         }
-        var element: XCUIElement = app
+        var element: XCUIElement = Elements.largestScrollable(app) ?? app
         if let locator = request["locator"] as? [String: Any] {
             switch Elements.resolve(app, locator, wait: timeout) {
             case .success(let match): element = match
@@ -220,8 +225,8 @@ private struct Operations {
         // `direction` is where the content moves into view: "down" drags the finger up.
         let (start, end): (CGVector, CGVector)
         switch request["direction"] as? String {
-        case "down": (start, end) = (CGVector(dx: 0.5, dy: 0.75), CGVector(dx: 0.5, dy: 0.25))
-        case "up": (start, end) = (CGVector(dx: 0.5, dy: 0.25), CGVector(dx: 0.5, dy: 0.75))
+        case "down": (start, end) = (CGVector(dx: 0.5, dy: 0.7), CGVector(dx: 0.5, dy: 0.3))
+        case "up": (start, end) = (CGVector(dx: 0.5, dy: 0.3), CGVector(dx: 0.5, dy: 0.7))
         case "right": (start, end) = (CGVector(dx: 0.8, dy: 0.5), CGVector(dx: 0.2, dy: 0.5))
         case "left": (start, end) = (CGVector(dx: 0.2, dy: 0.5), CGVector(dx: 0.8, dy: 0.5))
         default: return ["error": "direction must be up, down, left or right"]
@@ -258,7 +263,7 @@ private enum Elements {
     static let interactive: Set<XCUIElement.ElementType> = [
         .button, .link, .textField, .secureTextField, .searchField, .textView, .switch, .toggle,
         .slider, .stepper, .segmentedControl, .picker, .pickerWheel, .tab, .menuItem, .checkBox,
-        .radioButton, .cell, .key, .incrementArrow, .decrementArrow, .popUpButton, .menuButton,
+        .radioButton, .cell, .incrementArrow, .decrementArrow, .popUpButton, .menuButton,
     ]
 
     private static let names: [XCUIElement.ElementType: String] = [
@@ -275,6 +280,52 @@ private enum Elements {
     ]
 
     static func name(_ type: XCUIElement.ElementType) -> String { names[type] ?? "other" }
+
+    /// A snapshot taken once two consecutive ones agree (at most ~1.5 s), so
+    /// a transition still animating is not reported half-drawn.
+    static func settledSnapshot(_ app: XCUIApplication) -> (XCUIElementSnapshot, [XCUIElementSnapshot])? {
+        func flatten(_ root: XCUIElementSnapshot) -> [XCUIElementSnapshot] {
+            var all: [XCUIElementSnapshot] = []
+            func walk(_ node: XCUIElementSnapshot) {
+                all.append(node)
+                node.children.forEach(walk)
+            }
+            walk(root)
+            return all
+        }
+        func signature(_ nodes: [XCUIElementSnapshot]) -> [String] {
+            nodes.map { "\($0.elementType.rawValue)|\($0.label)|\($0.frame)" }
+        }
+        let deadline = Date(timeIntervalSinceNow: 1.5)
+        guard var root = try? app.snapshot() else { return nil }
+        var nodes = flatten(root)
+        while Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+            guard let next = try? app.snapshot() else { break }
+            let nextNodes = flatten(next)
+            let stable = signature(nextNodes) == signature(nodes)
+            (root, nodes) = (next, nextNodes)
+            if stable { break }
+        }
+        return (root, nodes)
+    }
+
+    /// The largest on-screen scroll container, so a drag does not start on a card or button.
+    static func largestScrollable(_ app: XCUIApplication) -> XCUIElement? {
+        guard let root = try? app.snapshot() else { return nil }
+        var best: (area: CGFloat, type: XCUIElement.ElementType, frame: CGRect)?
+        func walk(_ node: XCUIElementSnapshot) {
+            if [.scrollView, .table, .collectionView, .webView].contains(node.elementType) {
+                let visible = node.frame.intersection(root.frame)
+                let area = visible.isNull ? 0 : visible.width * visible.height
+                if area > (best?.area ?? 0) { best = (area, node.elementType, node.frame) }
+            }
+            node.children.forEach(walk)
+        }
+        walk(root)
+        guard let best else { return nil }
+        return app.descendants(matching: best.type).allElementsBoundByIndex.first { $0.frame == best.frame }
+    }
 
     static func type(named name: String) -> XCUIElement.ElementType? {
         names.first { $0.value == name }?.key
@@ -346,6 +397,23 @@ private enum Predicates {
         let quoted = format.replacingOccurrences(of: #"'[^']*'|"[^"]*""#, with: "", options: .regularExpression)
         return quoted.split(whereSeparator: { !$0.isLetter }).map(String.init)
             .allSatisfy { keys.contains($0) || operators.contains($0) } && !words.isEmpty
+    }
+}
+
+/// XCUITest waits for the app to go fully idle (often 1-3 s) around every
+/// action. Callers poll with `wait` instead, so the wait is skipped as
+/// WebDriverAgent does. ARTEMIS_QUIESCENCE=wait keeps Apple's behavior.
+private enum Quiescence {
+    static func skip() {
+        guard let process = NSClassFromString("XCUIApplicationProcess") else { return }
+        let one: @convention(block) (AnyObject, Bool) -> Void = { _, _ in }
+        let two: @convention(block) (AnyObject, Bool, Bool) -> Void = { _, _, _ in }
+        for (name, block) in [("waitForQuiescenceIncludingAnimationsIdle:", one as Any),
+                              ("waitForQuiescenceIncludingAnimationsIdle:isPreEvent:", two as Any)] {
+            if let method = class_getInstanceMethod(process, NSSelectorFromString(name)) {
+                method_setImplementation(method, imp_implementationWithBlock(block))
+            }
+        }
     }
 }
 
