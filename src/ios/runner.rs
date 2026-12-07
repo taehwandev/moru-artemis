@@ -1,42 +1,51 @@
-use std::{fs::File, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    net::{IpAddr, Ipv6Addr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use serde_json::Value;
 use tokio::{
     fs,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
     process::{Child, Command},
     sync::Mutex,
     time::{sleep, timeout, Instant},
 };
 use uuid::Uuid;
 
-use super::{require_booted, simctl};
+use super::{device::PhysicalDevice, require_booted, Target};
 
-const RUNNER_BUNDLE: &str = "dev.moru.artemis.runner.xctrunner";
-const POLL: Duration = Duration::from_millis(30);
+/// Restart before the runner's own 90-second idle exit can race a request.
+const IDLE_REUSE: Duration = Duration::from_secs(85);
 
 #[derive(Clone, Default)]
 pub(crate) struct Runner(Arc<Mutex<Option<Session>>>);
 
 struct Session {
-    udid: String,
+    target: Target,
     child: Child,
-    mailbox: PathBuf,
+    stream: BufReader<TcpStream>,
     log: PathBuf,
+    last_used: Instant,
 }
 
 impl Runner {
     pub(super) async fn execute(
         &self,
-        udid: &str,
+        target: &Target,
         request: &Value,
         timeout_ms: u64,
     ) -> Result<Value, String> {
         let mut slot = self.0.lock().await;
         let reusable = match slot.as_mut() {
             Some(run) => {
-                run.udid == udid
+                run.target == *target
+                    && run.last_used.elapsed() < IDLE_REUSE
                     && run.child.try_wait().map_err(|e| e.to_string())?.is_none()
-                    && run.mailbox.is_dir()
             }
             None => false,
         };
@@ -44,7 +53,7 @@ impl Runner {
             if let Some(mut old) = slot.take() {
                 old.stop().await;
             }
-            *slot = Some(Session::start(udid).await?);
+            *slot = Some(Session::start(target).await?);
         }
         let Some(run) = slot.as_mut() else {
             return Err("XCUITest runner unavailable".into());
@@ -71,9 +80,32 @@ impl Runner {
 }
 
 impl Session {
-    async fn start(udid: &str) -> Result<Self, String> {
-        require_booted(udid).await?;
-        let id = Uuid::new_v4().to_string();
+    async fn start(target: &Target) -> Result<Self, String> {
+        let (destination, signing, bind, startup) = match target {
+            Target::Simulator(udid) => {
+                require_booted(udid).await?;
+                let signing = vec!["CODE_SIGNING_ALLOWED=NO".to_string()];
+                (
+                    format!("platform=iOS Simulator,id={udid}"),
+                    signing,
+                    "loopback",
+                    120,
+                )
+            }
+            Target::Device(udid) => {
+                let team = PhysicalDevice::development_team().await?;
+                let signing = vec![
+                    "-allowProvisioningUpdates".to_string(),
+                    format!("DEVELOPMENT_TEAM={team}"),
+                ];
+                (format!("platform=iOS,id={udid}"), signing, "any", 300)
+            }
+        };
+        let id = Uuid::new_v4();
+        let port = match target {
+            Target::Simulator(_) => free_loopback_port()?,
+            Target::Device(_) => 49_152 + (id.as_u128() % 16_000) as u16,
+        };
         let scratch = std::env::temp_dir().join(format!("moru-artemis-ios-{id}"));
         fs::create_dir(&scratch).await.map_err(|e| e.to_string())?;
         let log = scratch.join("xcodebuild.log");
@@ -87,84 +119,107 @@ impl Session {
         let mut child = Command::new("xcodebuild")
             .args(["test", "-project"])
             .arg(project)
-            .args(["-scheme", "ArtemisRunner", "-destination"])
-            .arg(format!("platform=iOS Simulator,id={udid}"))
+            .args(["-scheme", "ArtemisRunner", "-destination", &destination])
             .args(["-parallel-testing-enabled", "NO", "-derivedDataPath"])
             .arg(&scratch)
-            .arg("CODE_SIGNING_ALLOWED=NO")
-            .env("TEST_RUNNER_ARTEMIS_SESSION", &id)
+            .args(&signing)
+            .env("TEST_RUNNER_ARTEMIS_SESSION", id.to_string())
+            .env("TEST_RUNNER_ARTEMIS_PORT", port.to_string())
+            .env("TEST_RUNNER_ARTEMIS_BIND", bind)
             .stdout(output)
             .stderr(error_output)
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("Could not start xcodebuild: {e}"))?;
 
-        let ready = timeout(Duration::from_secs(120), async {
+        let ready = timeout(Duration::from_secs(startup), async {
+            let mut address = None;
             loop {
                 ensure_running(&mut child, &log)?;
-                if let Ok(bytes) = simctl(&["get_app_container", udid, RUNNER_BUNDLE, "data"]).await
-                {
-                    let path = PathBuf::from(String::from_utf8_lossy(&bytes).trim())
-                        .join("Documents")
-                        .join(&id);
-                    if path.is_absolute() && path.join("ready").is_file() {
-                        return Ok::<_, String>(path);
+                let ip = match (target, address) {
+                    (Target::Simulator(_), _) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    (Target::Device(_), Some(ip)) => ip,
+                    // The tunnel may not exist yet while xcodebuild prepares the device.
+                    (Target::Device(udid), None) => {
+                        match PhysicalDevice::tunnel_address(udid).await {
+                            Ok(ip) => ip,
+                            Err(_) => {
+                                sleep(Duration::from_secs(1)).await;
+                                continue;
+                            }
+                        }
                     }
+                };
+                let attempt = timeout(Duration::from_secs(2), TcpStream::connect((ip, port)));
+                match attempt.await {
+                    Ok(Ok(stream)) => return Ok::<_, String>(stream),
+                    // Refused means the runner is not listening yet; anything
+                    // else may be a re-established tunnel with a new address.
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        address = Some(ip)
+                    }
+                    _ => address = None,
                 }
                 sleep(Duration::from_millis(300)).await;
             }
         })
         .await;
-        let mailbox = ready
+        let mut stream = ready
             .map_err(|_| format!("XCUITest runner startup timed out; see {}", log.display()))??;
+        stream.set_nodelay(true).map_err(|e| e.to_string())?;
+        stream
+            .write_all(format!("{id}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(Self {
-            udid: udid.into(),
+            target: target.clone(),
             child,
-            mailbox,
+            stream: BufReader::new(stream),
             log,
+            last_used: Instant::now(),
         })
     }
 
     async fn exchange(&mut self, request: &Value, timeout_ms: u64) -> Result<Value, String> {
-        let stage = self.mailbox.join("request.tmp");
-        let input = self.mailbox.join("request.json");
-        let output = self.mailbox.join("response.json");
         let budget = Duration::from_millis(timeout_ms) + Duration::from_secs(5);
-        let deadline = Instant::now() + budget;
-        fs::write(&stage, request.to_string())
+        let mut line = request.to_string();
+        line.push('\n');
+        let log = self.log.display().to_string();
+        let mut response = String::new();
+        let exchange = async {
+            self.stream.get_mut().write_all(line.as_bytes()).await?;
+            self.stream.read_line(&mut response).await
+        };
+        let read = timeout(budget, exchange)
             .await
-            .map_err(|e| e.to_string())?;
-        fs::rename(stage, input).await.map_err(|e| e.to_string())?;
-
-        loop {
-            match fs::read(&output).await {
-                Ok(bytes) => {
-                    fs::remove_file(&output).await.map_err(|e| e.to_string())?;
-                    return serde_json::from_slice(&bytes).map_err(|e| e.to_string());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
-            }
-            ensure_running(&mut self.child, &self.log)?;
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "XCUITest request timed out; see {}",
-                    self.log.display()
-                ));
-            }
-            sleep(POLL).await;
+            .map_err(|_| format!("XCUITest request timed out; see {log}"))?
+            .map_err(|e| format!("XCUITest runner connection failed ({e}); see {log}"))?;
+        if read == 0 {
+            return Err(format!("XCUITest runner closed the session; see {log}"));
         }
+        self.last_used = Instant::now();
+        serde_json::from_str(&response).map_err(|e| e.to_string())
     }
 
+    /// Closing the connection ends the runner's test; xcodebuild then exits.
     async fn stop(&mut self) {
-        let _ = fs::write(self.mailbox.join("stop"), []).await;
-        if timeout(Duration::from_secs(2), self.child.wait())
+        let _ = self.stream.get_mut().shutdown().await;
+        if timeout(Duration::from_secs(5), self.child.wait())
             .await
             .is_err()
         {
             let _ = self.child.kill().await;
         }
     }
+}
+
+/// A currently free loopback port for a Simulator runner, which shares the
+/// host network stack.
+fn free_loopback_port() -> Result<u16, String> {
+    std::net::TcpListener::bind("[::1]:0")
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .map_err(|e| format!("No free loopback port: {e}"))
 }
 
 fn ensure_running(child: &mut Child, log: &std::path::Path) -> Result<(), String> {

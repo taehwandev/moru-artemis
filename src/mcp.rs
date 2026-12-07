@@ -22,7 +22,7 @@ pub struct McpServer {
     adb: AdbClient,
     comparison: ComparisonStore,
     power: PowerGuard,
-    ios: ios::Simulator,
+    ios: ios::Ios,
 }
 
 impl Default for McpServer {
@@ -37,7 +37,7 @@ impl McpServer {
             adb: AdbClient::new(),
             comparison: ComparisonStore::new(),
             power: PowerGuard::new(),
-            ios: ios::Simulator::default(),
+            ios: ios::Ios::default(),
         }
     }
 
@@ -122,7 +122,7 @@ impl McpServer {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<Value, String> {
-        if ios::Simulator::handles(name) {
+        if ios::Ios::handles(name) {
             return self.ios.call(name, args).await;
         }
         if name == ScreenOffTool::NAME {
@@ -342,7 +342,7 @@ fn all_tool_definitions() -> Value {
     let mut tools = tool_definitions();
     if let Some(list) = tools.as_array_mut() {
         list.push(ScreenOffTool::definition());
-        list.extend(ios::Simulator::definitions());
+        list.extend(ios::Ios::definitions());
     }
     tools
 }
@@ -723,7 +723,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ios_tap["inputSchema"]["required"],
-            json!(["simulator_udid", "bundle_id", "accessibility_id"])
+            json!(["udid", "bundle_id", "accessibility_id"])
         );
         assert!(tools.iter().any(|t| t["name"] == ScreenOffTool::NAME));
     }
