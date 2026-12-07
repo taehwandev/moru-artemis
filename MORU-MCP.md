@@ -84,8 +84,13 @@ locators match. Flows are JSON files in `ARTEMIS_FLOW_DIR` (default
 | `record_frames` | Record screen via `screenrecord` + `ffmpeg` and return a PNG contact sheet |
 | `screen_off_mode` | `enabled: true` turns only the display panel off while the device stays awake; `enabled: false` restores it; omit `enabled` to read `{screen_off_mode, panel, wakefulness, keyguard_locked}` |
 
-Android typing uses `adb shell input text`, which takes ASCII only. Android
-snapshots use `uiautomator dump`, about 2 s per call.
+Android typing uses `adb shell input text` for ASCII, and for non-ASCII text
+(such as Hangul) lazily pushes a small reflection-only dex helper
+(`assets/moru-clipboard-helper.jar`, source in `android/clipboard-helper`) to
+`/data/local/tmp`, sets the clipboard via `IClipboard`, and sends
+`KEYCODE_PASTE` without changing the user's IME. Android snapshots use
+`uiautomator dump` (~2 s) and cache the dump until the next mutating action
+(or 5 s) so `snapshot` followed by `tap`/`type`/`scroll` avoids a duplicate dump.
 
 #### Changes from the Android-only tool set
 
@@ -157,9 +162,10 @@ several devices can be driven at once. A session ends after
 starts a new one. A timed-out tap is never replayed.
 
 The runner skips XCUITest's wait for the app to go idle, which can take seconds
-in apps with continuous animation; it instead waits for two snapshots 250 ms
-apart to agree (at most 1.5 s) after every action and before `snapshot`. Set
-`ARTEMIS_IOS_QUIESCENCE=wait` to restore XCUITest's wait.
+in apps with continuous animation; `snapshot` settles right after an action
+(two snapshots 120 ms apart agreeing, at most 0.8 s) and takes a single snapshot
+when the screen is already idle. Set `ARTEMIS_IOS_QUIESCENCE=wait` to restore
+XCUITest's wait.
 
 Screenshots and launches use `simctl` or `devicectl`. Use app-authored
 accessibility identifiers where possible, for example SwiftUI

@@ -44,20 +44,31 @@ impl Android<'_> {
         timeout_ms: u64,
     ) -> Result<Option<Value>, String> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut first = true;
         loop {
-            let (all, _) = self.visible(serial).await?;
+            let (all, _) = if first {
+                first = false;
+                self.visible_cached(serial).await?
+            } else {
+                self.visible(serial).await?
+            };
             let found = resolve(&all, locator)?.map(describe);
             if found.is_none() == absent || Instant::now() >= deadline {
                 return Ok(found);
             }
-            sleep(Duration::from_millis(250)).await;
+            sleep(Duration::from_millis(200)).await;
         }
     }
 
-    /// Center of the unique element the locator names.
+    /// Center of the unique element the locator names; reuses the cached dump
+    /// when valid, falling back to a fresh dump if the element is not present.
     pub async fn locate(&self, serial: &str, locator: &Locator) -> Result<(i32, i32), String> {
-        let (all, _) = self.visible(serial).await?;
-        resolve(&all, locator)?
+        let (all, _) = self.visible_cached(serial).await?;
+        if let Some(el) = resolve(&all, locator)? {
+            return el.center();
+        }
+        let (fresh, _) = self.visible(serial).await?;
+        resolve(&fresh, locator)?
             .ok_or_else(|| format!("No element matches {}", locator.describe()))?
             .center()
     }
@@ -76,7 +87,7 @@ impl Android<'_> {
     ) -> Result<(), String> {
         if let Some((x, y)) = at {
             self.0.tap(serial, x, y).await?;
-            sleep(Duration::from_millis(250)).await;
+            sleep(Duration::from_millis(150)).await;
         }
         self.0.input_text(serial, text, clear).await?;
         if submit {
@@ -92,12 +103,20 @@ impl Android<'_> {
         direction: &str,
         within: Option<&Locator>,
     ) -> Result<(), String> {
-        let (all, [w, h]) = self.visible(serial).await?;
+        let (all, [w, h]) = self.visible_cached(serial).await?;
         let [left, top, width, height] = match within {
             Some(locator) => {
-                let el = resolve(&all, locator)?
-                    .ok_or_else(|| format!("No element matches {}", locator.describe()))?;
-                frame(el)
+                let el = match resolve(&all, locator)? {
+                    Some(el) => frame(el),
+                    None => {
+                        let (fresh, _) = self.visible(serial).await?;
+                        frame(
+                            resolve(&fresh, locator)?
+                                .ok_or_else(|| format!("No element matches {}", locator.describe()))?,
+                        )
+                    }
+                };
+                el
             }
             // The largest scrollable area, so the drag does not start on a card or button.
             None => all
@@ -144,23 +163,32 @@ impl Android<'_> {
 
     async fn visible(&self, serial: &str) -> Result<(Vec<UiElement>, [i32; 2]), String> {
         let xml = self.0.dump_hierarchy(serial).await?;
-        let raw = parse_hierarchy_xml(&xml);
-        let (w, h) = infer_screen_size(&raw);
-        let all = raw
-            .into_iter()
-            .filter(|el| {
-                el.parsed_bounds.is_some_and(|b| {
-                    b.width() > 0
-                        && b.height() > 0
-                        && b.right > 0
-                        && b.bottom > 0
-                        && b.left < w
-                        && b.top < h
-                })
-            })
-            .collect();
-        Ok((all, [w, h]))
+        Ok(parse_visible(&xml))
     }
+
+    async fn visible_cached(&self, serial: &str) -> Result<(Vec<UiElement>, [i32; 2]), String> {
+        let xml = self.0.dump_hierarchy_cached(serial).await?;
+        Ok(parse_visible(&xml))
+    }
+}
+
+fn parse_visible(xml: &str) -> (Vec<UiElement>, [i32; 2]) {
+    let raw = parse_hierarchy_xml(xml);
+    let (w, h) = infer_screen_size(&raw);
+    let all = raw
+        .into_iter()
+        .filter(|el| {
+            el.parsed_bounds.is_some_and(|b| {
+                b.width() > 0
+                    && b.height() > 0
+                    && b.right > 0
+                    && b.bottom > 0
+                    && b.left < w
+                    && b.top < h
+            })
+        })
+        .collect();
+    (all, [w, h])
 }
 
 fn interactive(el: &UiElement) -> bool {

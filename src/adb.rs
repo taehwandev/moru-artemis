@@ -14,10 +14,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, Instant};
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const U2_DEVICE_PORT: u16 = 9008;
+const HIERARCHY_CACHE_TTL: Duration = Duration::from_secs(5);
 const CLIPBOARD_HELPER_JAR: &[u8] = include_bytes!("../assets/moru-clipboard-helper.jar");
 const CLIPBOARD_HELPER_CLASS: &str = "moru.artemis.ClipboardText";
 
@@ -27,6 +28,7 @@ pub struct AdbClient {
     host: Option<String>,
     port: Option<String>,
     hierarchy_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    hierarchy_cache: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     clipboard_ready: Arc<Mutex<HashMap<String, bool>>>,
 }
 
@@ -48,6 +50,7 @@ impl AdbClient {
             host,
             port,
             hierarchy_locks: Arc::new(Mutex::new(HashMap::new())),
+            hierarchy_cache: Arc::new(Mutex::new(HashMap::new())),
             clipboard_ready: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -207,15 +210,44 @@ impl AdbClient {
         None
     }
 
+    pub async fn invalidate_hierarchy(&self, serial: &str) {
+        self.hierarchy_cache.lock().await.remove(serial);
+    }
+
+    async fn store_hierarchy(&self, serial: &str, xml: &str) {
+        self.hierarchy_cache
+            .lock()
+            .await
+            .insert(serial.to_string(), (xml.to_string(), Instant::now()));
+    }
+
+    /// Return the cached UI hierarchy if no mutating action ran on `serial`
+    /// since it was captured (within `HIERARCHY_CACHE_TTL`), else dump fresh.
+    pub async fn dump_hierarchy_cached(&self, serial: &str) -> Result<String, String> {
+        let serial = Self::validate_serial(serial)?;
+        if let Some((xml, captured_at)) = self.hierarchy_cache.lock().await.get(&serial).cloned() {
+            if captured_at.elapsed() < HIERARCHY_CACHE_TTL {
+                return Ok(xml);
+            }
+        }
+        self.dump_hierarchy(&serial).await
+    }
+
     pub async fn dump_hierarchy(&self, serial: &str) -> Result<String, String> {
         let serial = Self::validate_serial(serial)?;
-        let lock = self.device_lock(&serial).await;
+        let xml = self.dump_hierarchy_uncached(&serial).await?;
+        self.store_hierarchy(&serial, &xml).await;
+        Ok(xml)
+    }
+
+    async fn dump_hierarchy_uncached(&self, serial: &str) -> Result<String, String> {
+        let lock = self.device_lock(serial).await;
         let _guard = lock.lock().await;
 
         // Tier 1: If a uiautomator2 daemon is already holding Android's singleton
         // UiAutomation connection on tcp:9008, query it directly (~20ms) instead
         // of colliding with exit code 137 (SIGKILL).
-        if let Some(xml) = self.try_u2_hierarchy(&serial).await {
+        if let Some(xml) = self.try_u2_hierarchy(serial).await {
             return Ok(xml);
         }
 
@@ -225,7 +257,7 @@ impl AdbClient {
         for attempt in 0..3 {
             if attempt > 0 {
                 sleep(Duration::from_millis(250 * attempt as u64)).await;
-                if let Some(xml) = self.try_u2_hierarchy(&serial).await {
+                if let Some(xml) = self.try_u2_hierarchy(serial).await {
                     return Ok(xml);
                 }
             }
@@ -233,7 +265,7 @@ impl AdbClient {
                 .run_raw(
                     &[
                         "-s",
-                        &serial,
+                        serial,
                         "exec-out",
                         "uiautomator",
                         "dump",
@@ -263,7 +295,7 @@ impl AdbClient {
         // Tier 3: Fallback to temp file on device and read back.
         match self
             .shell(
-                &serial,
+                serial,
                 "uiautomator dump --compressed /data/local/tmp/moru_uidump.xml",
                 15,
             )
@@ -275,7 +307,7 @@ impl AdbClient {
                 }
                 let xml_bytes = self
                     .run_raw(
-                        &["-s", &serial, "exec-out", "cat", "/data/local/tmp/moru_uidump.xml"],
+                        &["-s", serial, "exec-out", "cat", "/data/local/tmp/moru_uidump.xml"],
                         10,
                     )
                     .await?;
@@ -303,6 +335,7 @@ impl AdbClient {
         let serial = Self::validate_serial(serial)?;
         let cmd = format!("input tap {x} {y}");
         self.shell(&serial, &cmd, 10).await?;
+        self.invalidate_hierarchy(&serial).await;
         Ok(())
     }
 
@@ -318,6 +351,7 @@ impl AdbClient {
         let serial = Self::validate_serial(serial)?;
         let cmd = format!("input swipe {start_x} {start_y} {end_x} {end_y} {duration_ms}");
         self.shell(&serial, &cmd, 15).await?;
+        self.invalidate_hierarchy(&serial).await;
         Ok(())
     }
 
@@ -329,6 +363,7 @@ impl AdbClient {
         }
         let cmd = format!("input keyevent {key}");
         self.shell(&serial, &cmd, 10).await?;
+        self.invalidate_hierarchy(&serial).await;
         Ok(())
     }
 
@@ -357,6 +392,7 @@ impl AdbClient {
                 self.shell(&serial, &cmd, 15).await?;
             }
         }
+        self.invalidate_hierarchy(&serial).await;
         Ok(())
     }
 
@@ -433,6 +469,7 @@ impl AdbClient {
         if out.contains("Error:") {
             return Err(format!("App launch failed for {pkg}: {}", out.trim()));
         }
+        self.invalidate_hierarchy(&serial).await;
         Ok(())
     }
 }
@@ -713,5 +750,17 @@ mod tests {
             path.starts_with("/data/local/tmp/moru-artemis-clipboard-") && path.ends_with(".jar")
         );
         assert_eq!(&CLIPBOARD_HELPER_JAR[..2], b"PK");
+    }
+
+    #[tokio::test]
+    async fn hierarchy_cache_returns_stored_xml_until_invalidated() {
+        let adb = AdbClient::new();
+        adb.store_hierarchy("emu-test", "<hierarchy/>").await;
+        assert_eq!(
+            adb.dump_hierarchy_cached("emu-test").await.unwrap(),
+            "<hierarchy/>"
+        );
+        adb.invalidate_hierarchy("emu-test").await;
+        assert!(adb.hierarchy_cache.lock().await.get("emu-test").is_none());
     }
 }
