@@ -349,12 +349,26 @@ impl AdbClient {
     pub async fn launch_app(&self, serial: &str, package_name: &str) -> Result<(), String> {
         let serial = Self::validate_serial(serial)?;
         let pkg = package_name.trim();
-        if pkg.is_empty() || pkg.contains(char::is_whitespace) {
+        if pkg.is_empty()
+            || !pkg
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_')
+        {
             return Err("package_name must be a valid Android package identifier".to_string());
         }
-        let cmd = format!("monkey -p {pkg} -c android.intent.category.LAUNCHER 1");
-        let out = self.shell(&serial, &cmd, 20).await?;
-        if out.contains("No activities found to run") || out.contains("monkey aborted") {
+        // `am start` on the resolved launcher activity; monkey fails on some
+        // emulators ("SYS_KEYS has no physical keys").
+        let resolve = format!(
+            "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {pkg}"
+        );
+        let resolved = self.shell(&serial, &resolve, 10).await?;
+        let component = resolved
+            .lines()
+            .map(str::trim)
+            .rfind(|line| line.starts_with(&format!("{pkg}/")))
+            .ok_or_else(|| format!("App launch failed for {pkg}: no launcher activity"))?;
+        let out = self.shell(&serial, &format!("am start -n {component}"), 20).await?;
+        if out.contains("Error:") {
             return Err(format!("App launch failed for {pkg}: {}", out.trim()));
         }
         Ok(())
