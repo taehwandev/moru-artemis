@@ -1,6 +1,6 @@
 # moru-artemis
 
-Host-driven Android and iOS Simulator MCP server written in Rust (Apache-2.0).
+Host-driven Android and iOS (Simulator and device) MCP server written in Rust (Apache-2.0).
 
 > **Legacy Python fork:** The original Python fork of `google/artemis` (including the autonomous agent, web UI, and `moru_mcp.py`) is preserved on the `python` branch (`python-archive` tag).
 
@@ -11,7 +11,7 @@ Host-driven Android and iOS Simulator MCP server written in Rust (Apache-2.0).
 ### Prerequisites
 - Rust toolchain (`cargo`, `rustc`)
 - For Android: `adb` on `PATH` and an authorized Android device or emulator
-- For iOS Simulator: macOS, Xcode, and an installed iOS Simulator runtime
+- For iOS: macOS and Xcode, plus an installed iOS Simulator runtime or a paired iPhone/iPad with Developer Mode on and an Apple development team signed in to Xcode
 - Optional: `ffmpeg` on `PATH` for `record_frames`
 
 ### Build

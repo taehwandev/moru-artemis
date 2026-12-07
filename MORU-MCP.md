@@ -90,23 +90,27 @@ immediately, so waking after it returns that error; a screen-timeout sleep is
 woken and continues while the device's lock delay has not elapsed. The check is
 cached for one second per device.
 
-## iOS Simulator
+## iOS Simulator and devices
 
-Use macOS with full Xcode selected and an installed iOS Simulator runtime. Keep
-the source checkout available to the server so it can build the bundled XCTest
-runner on the first accessibility call. A relocated installation can set
-`ARTEMIS_IOS_RUNNER_PROJECT` to the absolute path of `ios/ArtemisRunner.xcodeproj`.
+Use macOS with full Xcode selected. Simulators need an installed iOS Simulator
+runtime; a physical iPhone or iPad must be paired with this Mac, unlocked, and
+have Developer Mode on. Keep the source checkout available to the server so it
+can build the bundled XCTest runner on the first accessibility call. A relocated
+installation can set `ARTEMIS_IOS_RUNNER_PROJECT` to the absolute path of
+`ios/ArtemisRunner.xcodeproj`.
 
-Call `ios_devices`, boot the chosen Simulator, and install the target app
-before calling the other tools. Every device operation takes the full
-`simulator_udid` from that list. The app needs to be in the foreground for
-accessibility operations. Use app-authored accessibility identifiers, for
-example SwiftUI `.accessibilityIdentifier("continue")`.
+Call `ios_devices`; it returns `simulators` and paired physical `devices`. Boot
+the chosen Simulator or connect the device, and install the target app before
+calling the other tools. Every device operation takes the full `udid` from that
+list: a Simulator UUID or a device hardware UDID. The app needs to be in the
+foreground for accessibility operations. Use app-authored accessibility
+identifiers, for example SwiftUI `.accessibilityIdentifier("continue")`; system
+controls may also expose one, such as an SF Symbol name.
 
 | Tool | Additional arguments | Result |
 | --- | --- | --- |
-| `ios_devices` | None | Available iOS Simulators with UDID and state |
-| `ios_launch_app` | `bundle_id` | The launched app and Simulator |
+| `ios_devices` | None | Available Simulators and paired devices with UDIDs |
+| `ios_launch_app` | `bundle_id` | The launched app and target |
 | `ios_screenshot` | None | PNG MCP image |
 | `ios_find_element` | `bundle_id`, `accessibility_id` | `found` and, for a match, `hittable` |
 | `ios_tap_element` | `bundle_id`, `accessibility_id` | `tapped` for one hittable match |
@@ -117,11 +121,17 @@ element query after the runner starts. A missing element returns `found: false`
 for lookups and waits. Duplicate matches and non-hittable taps return tool errors.
 
 The server keeps one XCUITest session warm for repeated calls to the same
-Simulator. Element calls verify that the Simulator is booted when starting
-the runner. Switching Simulator or leaving the runner idle for 90 seconds starts
-a new session on the next accessibility call. XCUITest evaluates the targeted
-query in-process. Screenshot capture is a separate tool. A timed-out tap is
-never automatically replayed. The runner starts on a booted Simulator, writes
-temporary build logs on the host, and may remain installed as a test runner app.
-The iOS tools support Simulator runtimes only. The Android tools retain their
-existing names and ADB arguments.
+target. The runner serves one authenticated TCP connection: on loopback for a
+Simulator, and through the CoreDevice tunnel for a device. Switching target or
+leaving the runner idle for 85 seconds starts a new session on the next
+accessibility call. XCUITest evaluates the targeted query in-process. Screenshot
+capture and app launch use `simctl` or `devicectl` and are separate tools. A
+timed-out tap is never automatically replayed. The runner writes temporary build
+logs on the host and may remain installed as a test runner app.
+
+On a device the runner is signed automatically (`-allowProvisioningUpdates`)
+with the single development team signed in to Xcode. With several teams, set
+`ARTEMIS_IOS_DEVELOPMENT_TEAM` to the 10-character team ID. The first device
+session builds, signs and installs the runner; the device listens on a random
+port in 49152–65151 that only accepts the per-session token. The Android tools
+retain their existing names and ADB arguments.
