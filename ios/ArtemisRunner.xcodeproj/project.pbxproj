@@ -19,8 +19,9 @@
 			IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 			PRODUCT_BUNDLE_IDENTIFIER = dev.moru.artemis.runner;
 			PRODUCT_NAME = "$(TARGET_NAME)";
-			SDKROOT = iphonesimulator;
-			SUPPORTED_PLATFORMS = iphonesimulator;
+			SDKROOT = iphoneos;
+			SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			CODE_SIGN_STYLE = Automatic;
 			SWIFT_VERSION = 5.0;
 			TARGETED_DEVICE_FAMILY = "1,2";
 		}; name = Debug; };
