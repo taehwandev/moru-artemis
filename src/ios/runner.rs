@@ -1,4 +1,8 @@
+// owner: src/ios (warm XCUITest sessions); allowed imports: std, tokio, serde_json, uuid, super;
+// forbidden imports: crate::adb, crate::tools; callers/tests: ios/mod.rs, live runs;
+// verification: cargo test + Simulator and device runs.
 use std::{
+    collections::HashMap,
     fs::File,
     net::{IpAddr, Ipv6Addr},
     path::PathBuf,
@@ -17,16 +21,29 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{device::PhysicalDevice, require_booted, Target};
+use super::{
+    build::{xctestrun, Flavor},
+    device::PhysicalDevice,
+    require_booted, Target,
+};
 
-/// Restart before the runner's own 90-second idle exit can race a request.
-const IDLE_REUSE: Duration = Duration::from_secs(85);
+/// Seconds a runner waits for the next request before ending its session.
+fn idle_secs() -> u64 {
+    std::env::var("ARTEMIS_IOS_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| (30..=86_400).contains(v))
+        .unwrap_or(600)
+}
 
+/// A device's session slot, locked for one request at a time.
+type Slot = Arc<Mutex<Option<Session>>>;
+
+/// One warm runner per device; devices run concurrently.
 #[derive(Clone, Default)]
-pub(crate) struct Runner(Arc<Mutex<Option<Session>>>);
+pub(crate) struct Runner(Arc<Mutex<HashMap<String, Slot>>>);
 
 struct Session {
-    target: Target,
     child: Child,
     stream: BufReader<TcpStream>,
     log: PathBuf,
@@ -34,17 +51,26 @@ struct Session {
 }
 
 impl Runner {
+    /// Send one request, starting or replacing the device's session as needed.
     pub(super) async fn execute(
         &self,
         target: &Target,
         request: &Value,
         timeout_ms: u64,
     ) -> Result<Value, String> {
-        let mut slot = self.0.lock().await;
+        let slot = self
+            .0
+            .lock()
+            .await
+            .entry(target.udid().to_string())
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().await;
+        // Restart a few seconds before the runner's own idle exit can race a request.
+        let reuse = Duration::from_secs(idle_secs() - 5);
         let reusable = match slot.as_mut() {
             Some(run) => {
-                run.target == *target
-                    && run.last_used.elapsed() < IDLE_REUSE
+                run.last_used.elapsed() < reuse
                     && run.child.try_wait().map_err(|e| e.to_string())?.is_none()
             }
             None => false,
@@ -73,34 +99,39 @@ impl Runner {
     }
 
     pub(crate) async fn shutdown(&self) {
-        if let Some(mut run) = self.0.lock().await.take() {
-            run.stop().await;
+        let slots: Vec<_> = self.0.lock().await.drain().map(|(_, s)| s).collect();
+        for slot in slots {
+            if let Some(mut run) = slot.lock().await.take() {
+                run.stop().await;
+            }
         }
     }
 }
 
 impl Session {
     async fn start(target: &Target) -> Result<Self, String> {
-        let (destination, signing, bind, startup) = match target {
+        let (flavor, destination, bind, startup) = match target {
             Target::Simulator(udid) => {
                 require_booted(udid).await?;
-                let signing = vec!["CODE_SIGNING_ALLOWED=NO".to_string()];
                 (
+                    Flavor::Simulator,
                     format!("platform=iOS Simulator,id={udid}"),
-                    signing,
                     "loopback",
-                    120,
+                    300,
                 )
             }
             Target::Device(udid) => {
                 let team = PhysicalDevice::development_team().await?;
-                let signing = vec![
-                    "-allowProvisioningUpdates".to_string(),
-                    format!("DEVELOPMENT_TEAM={team}"),
-                ];
-                (format!("platform=iOS,id={udid}"), signing, "any", 300)
+                (
+                    Flavor::Device(team),
+                    format!("platform=iOS,id={udid}"),
+                    "any",
+                    600,
+                )
             }
         };
+        // The first use builds the runner; later sessions only install and run it.
+        let xctestrun = xctestrun(&flavor).await?;
         let id = Uuid::new_v4();
         let port = match target {
             Target::Simulator(_) => free_loopback_port()?,
@@ -111,77 +142,43 @@ impl Session {
         let log = scratch.join("xcodebuild.log");
         let output = File::create(&log).map_err(|e| e.to_string())?;
         let error_output = output.try_clone().map_err(|e| e.to_string())?;
-        let project = std::env::var_os("ARTEMIS_IOS_RUNNER_PROJECT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ios/ArtemisRunner.xcodeproj")
-            });
         let mut child = Command::new("xcodebuild")
-            .args(["test", "-project"])
-            .arg(project)
-            .args(["-scheme", "ArtemisRunner", "-destination", &destination])
-            .args(["-parallel-testing-enabled", "NO", "-derivedDataPath"])
-            .arg(&scratch)
-            .args(&signing)
+            .args(["test-without-building", "-xctestrun"])
+            .arg(&xctestrun)
+            .args(["-destination", &destination, "-resultBundlePath"])
+            .arg(scratch.join("result.xcresult"))
             .env("TEST_RUNNER_ARTEMIS_SESSION", id.to_string())
             .env("TEST_RUNNER_ARTEMIS_PORT", port.to_string())
             .env("TEST_RUNNER_ARTEMIS_BIND", bind)
+            .env("TEST_RUNNER_ARTEMIS_IDLE_SECS", idle_secs().to_string())
             .stdout(output)
             .stderr(error_output)
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("Could not start xcodebuild: {e}"))?;
 
-        let ready = timeout(Duration::from_secs(startup), async {
-            let mut address = None;
-            loop {
-                ensure_running(&mut child, &log)?;
-                let ip = match (target, address) {
-                    (Target::Simulator(_), _) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-                    (Target::Device(_), Some(ip)) => ip,
-                    // The tunnel may not exist yet while xcodebuild prepares the device.
-                    (Target::Device(udid), None) => {
-                        match PhysicalDevice::tunnel_address(udid).await {
-                            Ok(ip) => ip,
-                            Err(_) => {
-                                sleep(Duration::from_secs(1)).await;
-                                continue;
-                            }
-                        }
-                    }
-                };
-                let attempt = timeout(Duration::from_secs(2), TcpStream::connect((ip, port)));
-                match attempt.await {
-                    Ok(Ok(stream)) => return Ok::<_, String>(stream),
-                    // Refused means the runner is not listening yet; anything
-                    // else may be a re-established tunnel with a new address.
-                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        address = Some(ip)
-                    }
-                    _ => address = None,
-                }
-                sleep(Duration::from_millis(300)).await;
-            }
-        })
-        .await;
-        let mut stream = ready
-            .map_err(|_| format!("XCUITest runner startup timed out; see {}", log.display()))??;
-        stream.set_nodelay(true).map_err(|e| e.to_string())?;
+        let stream = timeout(
+            Duration::from_secs(startup),
+            connect(target, port, &mut child, &log),
+        )
+        .await
+        .map_err(|_| format!("XCUITest runner startup timed out; see {}", log.display()))??;
+        let mut stream = BufReader::new(stream);
         stream
+            .get_mut()
             .write_all(format!("{id}\n").as_bytes())
             .await
             .map_err(|e| e.to_string())?;
         Ok(Self {
-            target: target.clone(),
             child,
-            stream: BufReader::new(stream),
+            stream,
             log,
             last_used: Instant::now(),
         })
     }
 
     async fn exchange(&mut self, request: &Value, timeout_ms: u64) -> Result<Value, String> {
-        let budget = Duration::from_millis(timeout_ms) + Duration::from_secs(5);
+        let budget = Duration::from_millis(timeout_ms) + Duration::from_secs(15);
         let mut line = request.to_string();
         line.push('\n');
         let log = self.log.display().to_string();
@@ -213,21 +210,51 @@ impl Session {
     }
 }
 
-/// A currently free loopback port for a Simulator runner, which shares the
-/// host network stack.
+/// Connect once the runner listens: loopback for a Simulator, else the tunnel address.
+async fn connect(
+    target: &Target,
+    port: u16,
+    child: &mut Child,
+    log: &std::path::Path,
+) -> Result<TcpStream, String> {
+    let mut address = None;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "XCUITest runner exited ({status}); see {}",
+                log.display()
+            ));
+        }
+        let ip = match (target, address) {
+            (Target::Simulator(_), _) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            (Target::Device(_), Some(ip)) => ip,
+            // The tunnel may not exist yet while xcodebuild prepares the device.
+            (Target::Device(udid), None) => match PhysicalDevice::tunnel_address(udid).await {
+                Ok(ip) => ip,
+                Err(_) => {
+                    sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            },
+        };
+        match timeout(Duration::from_secs(2), TcpStream::connect((ip, port))).await {
+            Ok(Ok(stream)) => {
+                stream.set_nodelay(true).map_err(|e| e.to_string())?;
+                return Ok(stream);
+            }
+            // Refused means the runner is not listening yet; anything else may be
+            // a re-established tunnel with a new address.
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => address = Some(ip),
+            _ => address = None,
+        }
+        sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// A currently free loopback port for a Simulator runner, which shares the host network stack.
 fn free_loopback_port() -> Result<u16, String> {
     std::net::TcpListener::bind("[::1]:0")
         .and_then(|listener| listener.local_addr())
         .map(|address| address.port())
         .map_err(|e| format!("No free loopback port: {e}"))
-}
-
-fn ensure_running(child: &mut Child, log: &std::path::Path) -> Result<(), String> {
-    if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-        return Err(format!(
-            "XCUITest runner exited ({status}); see {}",
-            log.display()
-        ));
-    }
-    Ok(())
 }

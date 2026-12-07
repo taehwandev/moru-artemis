@@ -1,163 +1,80 @@
+mod build;
 mod device;
 mod runner;
 mod target;
 
 use std::{future::Future, time::Duration};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::{fs, process::Command, time::timeout};
 use uuid::Uuid;
-
-use super::{image_result, json_result, opt_i64, req_str};
 
 use device::PhysicalDevice;
 use runner::Runner;
 pub(crate) use target::Target;
 
-/// iOS tools for Simulators and physical devices, sharing one warm runner.
+/// iOS backend for Simulators and physical devices, sharing warm runners.
 #[derive(Clone, Default)]
-pub(super) struct Ios(Runner);
-
-const TOOLS: [(&str, &str); 6] = [
-    (
-        "ios_devices",
-        "List available iOS Simulators and paired physical iOS devices with their UDIDs",
-    ),
-    (
-        "ios_launch_app",
-        "Launch an installed app on a booted Simulator or connected iOS device",
-    ),
-    (
-        "ios_screenshot",
-        "Capture a booted Simulator or connected iOS device as a PNG",
-    ),
-    (
-        "ios_find_element",
-        "Find an element by exact accessibility identifier",
-    ),
-    (
-        "ios_tap_element",
-        "Tap a unique, hittable accessibility identifier",
-    ),
-    (
-        "ios_wait_for_element",
-        "Wait for an exact accessibility identifier to appear",
-    ),
-];
+pub(crate) struct Ios(Runner);
 
 impl Ios {
-    pub(super) fn definitions() -> impl Iterator<Item = Value> {
-        TOOLS.into_iter().map(|(name, description)| {
-            let mut properties = Map::new();
-            let mut required = vec![];
-            for key in ["udid", "bundle_id", "accessibility_id"] {
-                let applies = match key {
-                    "udid" => name != "ios_devices",
-                    "bundle_id" => name != "ios_devices" && name != "ios_screenshot",
-                    _ => name.ends_with("_element"),
-                };
-                if applies {
-                    properties.insert(key.into(), json!({"type": "string", "minLength": 1}));
-                    required.push(key);
-                }
-            }
-            if name == "ios_wait_for_element" {
-                properties.insert(
-                    "timeout_ms".into(),
-                    json!({
-                        "type": "integer", "minimum": 0, "maximum": 10000, "default": 3000
-                    }),
-                );
-            }
-            json!({"name": name, "description": description, "inputSchema": {
-                "type": "object", "properties": properties, "required": required
-            }})
-        })
+    /// Available Simulators and paired physical devices.
+    pub(crate) async fn devices(&self) -> Result<Vec<Value>, String> {
+        let mut out: Vec<Value> = simulators("available")
+            .await?
+            .into_iter()
+            .map(|sim| {
+                json!({"id": sim["udid"], "platform": "ios", "kind": "simulator",
+                    "name": sim["name"], "state": sim["state"]})
+            })
+            .collect();
+        for device in PhysicalDevice::devices().await? {
+            out.push(
+                json!({"id": device["udid"], "platform": "ios", "kind": "device",
+                "name": device["name"], "model": device["model"], "os": device["os_version"],
+                "state": device["pairing_state"]}),
+            );
+        }
+        Ok(out)
     }
 
-    pub(super) fn handles(name: &str) -> bool {
-        TOOLS.iter().any(|(tool, _)| *tool == name)
+    pub(crate) async fn launch(&self, target: &Target, bundle: &str) -> Result<(), String> {
+        let bundle = bundle_id(bundle)?;
+        match target {
+            Target::Simulator(udid) => {
+                require_booted(udid).await?;
+                simctl(&["launch", udid, bundle]).await.map(drop)
+            }
+            Target::Device(udid) => PhysicalDevice::launch(udid, bundle).await,
+        }
     }
 
-    pub(super) async fn call(
+    pub(crate) async fn screenshot(&self, target: &Target) -> Result<Vec<u8>, String> {
+        match target {
+            Target::Simulator(udid) => {
+                require_booted(udid).await?;
+                simulator_screenshot(udid).await
+            }
+            Target::Device(udid) => PhysicalDevice::screenshot(udid).await,
+        }
+    }
+
+    /// One runner operation against `bundle`; `wait_ms` extends the request budget.
+    pub(crate) async fn run(
         &self,
-        name: &str,
-        args: &Map<String, Value>,
+        target: &Target,
+        bundle: &str,
+        mut request: Value,
+        wait_ms: u64,
     ) -> Result<Value, String> {
-        if !cfg!(target_os = "macos") {
-            return Err("iOS tools require macOS and Xcode".into());
-        }
-        if name == "ios_devices" {
-            return Ok(json_result(&json!({
-                "simulators": simulators("available").await?,
-                "devices": PhysicalDevice::devices().await?,
-            })));
-        }
-
-        let target = Target::parse(req_str(args, "udid")?)?;
-        let bundle = match name {
-            "ios_screenshot" => None,
-            _ => Some(bundle_id(req_str(args, "bundle_id")?)?),
-        };
-        match (name, bundle) {
-            ("ios_screenshot", _) => {
-                let png = match &target {
-                    Target::Simulator(udid) => {
-                        require_booted(udid).await?;
-                        simulator_screenshot(udid).await?
-                    }
-                    Target::Device(udid) => PhysicalDevice::screenshot(udid).await?,
-                };
-                Ok(image_result(&png, "image/png"))
-            }
-            ("ios_launch_app", Some(bundle)) => {
-                match &target {
-                    Target::Simulator(udid) => {
-                        require_booted(udid).await?;
-                        simctl(&["launch", udid, bundle]).await?;
-                    }
-                    Target::Device(udid) => PhysicalDevice::launch(udid, bundle).await?,
-                }
-                Ok(json_result(
-                    &json!({"udid": target.udid(), "bundle_id": bundle}),
-                ))
-            }
-            (_, Some(bundle)) if name.ends_with("_element") => {
-                let (request, timeout_ms) = element_request(name, bundle, args)?;
-                let result = self.0.execute(&target, &request, timeout_ms).await?;
-                Ok(json_result(&result))
-            }
-            _ => Err(format!("Unknown iOS tool: {name}")),
-        }
+        request["bundle"] = json!(bundle_id(bundle)?);
+        request["timeoutMs"] = json!(wait_ms);
+        self.0.execute(target, &request, wait_ms).await
     }
 
-    pub(super) async fn shutdown(&self) {
+    pub(crate) async fn shutdown(&self) {
         self.0.shutdown().await;
     }
-}
-
-fn element_request(
-    name: &str,
-    bundle: &str,
-    args: &Map<String, Value>,
-) -> Result<(Value, u64), String> {
-    let identifier = req_str(args, "accessibility_id")?;
-    if identifier.trim().is_empty() || identifier.len() > 1024 {
-        return Err("accessibility_id must contain 1–1024 bytes".into());
-    }
-    let timeout_ms = if name == "ios_wait_for_element" {
-        opt_i64(args, "timeout_ms")?.unwrap_or(3000)
-    } else {
-        0
-    };
-    if !(0..=10_000).contains(&timeout_ms) {
-        return Err("timeout_ms must be between 0 and 10000".into());
-    }
-    Ok((
-        json!({"operation": name, "bundle": bundle, "identifier": identifier,
-        "timeoutMs": timeout_ms}),
-        timeout_ms as u64,
-    ))
 }
 
 fn bundle_id(bundle: &str) -> Result<&str, String> {
@@ -264,17 +181,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn element_request_bounds_wait() {
-        let mut args = Map::new();
-        args.insert("accessibility_id".into(), json!("gearshape"));
-        args.insert("timeout_ms".into(), json!(10_001));
-        assert!(element_request("ios_wait_for_element", "a.b", &args).is_err());
-        args.insert("timeout_ms".into(), json!(250));
-        let (request, wait) = element_request("ios_wait_for_element", "a.b", &args).unwrap();
-        assert_eq!((request["timeoutMs"].as_i64(), wait), (Some(250), 250));
-        assert_eq!(
-            element_request("ios_tap_element", "a.b", &args).unwrap().1,
-            0
-        );
+    fn bundle_id_accepts_reverse_dns_only() {
+        assert!(bundle_id("app.thdev.moru.mobile").is_ok());
+        for bad in ["", "nodot", "a..b", "a.b c", "a.b/c"] {
+            assert!(bundle_id(bad).is_err(), "{bad}");
+        }
     }
 }

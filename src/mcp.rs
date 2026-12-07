@@ -15,14 +15,24 @@ use crate::perf::{perf_frame_stats, record_frames};
 use crate::power::{PowerGuard, ScreenOffTool};
 
 #[path = "ios/mod.rs"]
-mod ios;
+pub(crate) mod ios;
+#[path = "tools/mod.rs"]
+mod tools;
+
+/// Android-only tools listed next to the shared ones.
+const ANDROID_ONLY: [&str; 4] = [
+    "capture_baseline",
+    "compare_current",
+    "perf_frame_stats",
+    "record_frames",
+];
 
 #[derive(Clone)]
 pub struct McpServer {
     adb: AdbClient,
     comparison: ComparisonStore,
     power: PowerGuard,
-    ios: ios::Ios,
+    tools: tools::Tools,
 }
 
 impl Default for McpServer {
@@ -37,13 +47,13 @@ impl McpServer {
             adb: AdbClient::new(),
             comparison: ComparisonStore::new(),
             power: PowerGuard::new(),
-            ios: ios::Ios::default(),
+            tools: tools::Tools::default(),
         }
     }
 
-    /// Stop the iOS runner and restore devices left in screen-off mode.
+    /// Stop iOS runners and restore devices left in screen-off mode.
     pub async fn shutdown(&self) {
-        self.ios.shutdown().await;
+        self.tools.shutdown().await;
         self.power.restore_all(&self.adb).await;
     }
 
@@ -122,8 +132,13 @@ impl McpServer {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<Value, String> {
-        if ios::Ios::handles(name) {
-            return self.ios.call(name, args).await;
+        if tools::Tools::handles(name) {
+            if let Some(serial) = tools::Tools::android_serial(args) {
+                if needs_awake_device(name) {
+                    self.power.ensure_ready(&self.adb, serial).await?;
+                }
+            }
+            return self.tools.call(&self.adb, name, args).await;
         }
         if name == ScreenOffTool::NAME {
             let res = ScreenOffTool::call(&self.power, &self.adb, args).await?;
@@ -139,15 +154,6 @@ impl McpServer {
 
     async fn dispatch_tool(&self, name: &str, args: &Map<String, Value>) -> Result<Value, String> {
         match name {
-            "devices" => {
-                let list = self.adb.devices().await?;
-                Ok(text_result(&serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())))
-            }
-            "screenshot" => {
-                let serial = req_str(args, "device_serial")?;
-                let jpeg = self.adb.screenshot_jpeg(serial).await?;
-                Ok(image_result(&jpeg, "image/jpeg"))
-            }
             "hierarchy" => {
                 let serial = req_str(args, "device_serial")?;
                 let package = opt_str(args, "package")?;
@@ -174,13 +180,6 @@ impl McpServer {
                 );
                 Ok(text_result(&out))
             }
-            "tap" => {
-                let serial = req_str(args, "device_serial")?;
-                let x = req_i32(args, "x")?;
-                let y = req_i32(args, "y")?;
-                self.adb.tap(serial, x, y).await?;
-                Ok(text_result("Success"))
-            }
             "swipe" => {
                 let serial = req_str(args, "device_serial")?;
                 let start_x = req_i32(args, "start_x")?;
@@ -203,25 +202,13 @@ impl McpServer {
                 let text = req_str(args, "text")?;
                 let clear_existing = opt_bool(args, "clear_existing")?.unwrap_or(false);
                 let elements = fetch_elements(&self.adb, serial).await?;
-                let focused = find_element_at_coords(&elements, x, y)
-                    .is_some_and(|el| el.is_focused());
+                let focused =
+                    find_element_at_coords(&elements, x, y).is_some_and(|el| el.is_focused());
                 if !focused {
                     self.adb.tap(serial, x, y).await?;
                     sleep(Duration::from_secs(1)).await;
                 }
                 self.adb.input_text(serial, text, clear_existing).await?;
-                Ok(text_result("Success"))
-            }
-            "press_key" => {
-                let serial = req_str(args, "device_serial")?;
-                let keycode = req_str(args, "keycode")?;
-                self.adb.press_key(serial, keycode).await?;
-                Ok(text_result("Success"))
-            }
-            "launch_app" => {
-                let serial = req_str(args, "device_serial")?;
-                let package_name = req_str(args, "package_name")?;
-                self.adb.launch_app(serial, package_name).await?;
                 Ok(text_result("Success"))
             }
             "tap_element" => {
@@ -338,23 +325,29 @@ fn needs_awake_device(name: &str) -> bool {
     name != "devices" && name != ScreenOffTool::NAME
 }
 
+/// Shared tools, then Android-only tools. Older Android tool names stay callable but unlisted.
 fn all_tool_definitions() -> Value {
-    let mut tools = tool_definitions();
-    if let Some(list) = tools.as_array_mut() {
-        list.push(ScreenOffTool::definition());
-        list.extend(ios::Ios::definitions());
+    let mut list = tools::Tools::definitions();
+    if let Some(legacy) = tool_definitions().as_array() {
+        list.extend(
+            legacy
+                .iter()
+                .filter(|t| ANDROID_ONLY.iter().any(|n| t["name"] == *n))
+                .cloned(),
+        );
     }
-    tools
+    list.push(ScreenOffTool::definition());
+    Value::Array(list)
 }
 
-fn text_result(text: &str) -> Value {
+pub(crate) fn text_result(text: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }],
         "isError": false,
     })
 }
 
-fn json_result(value: &Value) -> Value {
+pub(crate) fn json_result(value: &Value) -> Value {
     json!({
         "content": [{
             "type": "text",
@@ -365,7 +358,7 @@ fn json_result(value: &Value) -> Value {
     })
 }
 
-fn image_result(bytes: &[u8], mime_type: &str) -> Value {
+pub(crate) fn image_result(bytes: &[u8], mime_type: &str) -> Value {
     json!({
         "content": [{
             "type": "image",
@@ -716,15 +709,13 @@ mod tests {
             .await
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 24);
-        let ios_tap = tools
+        assert_eq!(tools.len(), 15);
+        let tap = tools.iter().find(|t| t["name"] == "tap").unwrap();
+        assert_eq!(tap["inputSchema"]["required"], json!(["device"]));
+        assert!(tools
             .iter()
-            .find(|t| t["name"] == "ios_tap_element")
-            .unwrap();
-        assert_eq!(
-            ios_tap["inputSchema"]["required"],
-            json!(["udid", "bundle_id", "accessibility_id"])
-        );
+            .all(|t| !t["name"].as_str().unwrap().starts_with("ios_")));
+        assert!(tools.iter().all(|t| t["name"] != "tap_element"));
         assert!(tools.iter().any(|t| t["name"] == ScreenOffTool::NAME));
     }
 }
