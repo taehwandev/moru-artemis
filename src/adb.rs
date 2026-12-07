@@ -152,6 +152,16 @@ impl AdbClient {
         Ok(())
     }
 
+    pub async fn push(&self, serial: &str, local: &Path, remote: &str) -> Result<(), String> {
+        let serial = Self::validate_serial(serial)?;
+        let local_str = local
+            .to_str()
+            .ok_or_else(|| "invalid local path".to_string())?;
+        self.run_raw(&["-s", &serial, "push", local_str, remote], 30)
+            .await?;
+        Ok(())
+    }
+
     pub async fn screenshot_jpeg(&self, serial: &str) -> Result<Vec<u8>, String> {
         let serial = Self::validate_serial(serial)?;
         let raw_bytes = self

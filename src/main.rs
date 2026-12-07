@@ -3,6 +3,7 @@ mod comparison;
 mod elements;
 mod mcp;
 mod perf;
+mod power;
 
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -15,7 +16,17 @@ async fn main() {
     let mut stdout = io::stdout();
     let mut lines = BufReader::new(stdin).lines();
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    loop {
+        let line = tokio::select! {
+            next = lines.next_line() => match next {
+                Ok(Some(line)) => line,
+                _ => break,
+            },
+            _ = &mut shutdown => break,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -31,5 +42,31 @@ async fn main() {
                 }
             }
         }
+    }
+
+    // Stdin closed or the process was asked to stop: put any panel we turned
+    // off back to the state the system wants.
+    server.shutdown().await;
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(term) => term,
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }

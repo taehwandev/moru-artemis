@@ -12,11 +12,13 @@ use crate::elements::{
     tap_element, validate_selector, validate_wait_args, wait_for_element,
 };
 use crate::perf::{perf_frame_stats, record_frames};
+use crate::power::{PowerGuard, ScreenOffTool};
 
 #[derive(Clone)]
 pub struct McpServer {
     adb: AdbClient,
     comparison: ComparisonStore,
+    power: PowerGuard,
 }
 
 impl Default for McpServer {
@@ -30,7 +32,13 @@ impl McpServer {
         Self {
             adb: AdbClient::new(),
             comparison: ComparisonStore::new(),
+            power: PowerGuard::new(),
         }
+    }
+
+    /// Restore every device left in screen-off mode; call once on shutdown.
+    pub async fn shutdown(&self) {
+        self.power.restore_all(&self.adb).await;
     }
 
     pub async fn handle_message(&self, line: &str) -> Option<Value> {
@@ -62,7 +70,7 @@ impl McpServer {
                 }
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/list" => Ok(json!({ "tools": all_tool_definitions() })),
             "tools/call" => self.call_tool(&params).await,
             other => Err((-32601, format!("Method not found: {other}"))),
         };
@@ -92,13 +100,32 @@ impl McpServer {
             .cloned()
             .unwrap_or_default();
 
-        match self.dispatch_tool(name, &args).await {
+        match self.guarded_dispatch(name, &args).await {
             Ok(result) => Ok(result),
             Err(err) => Ok(json!({
                 "content": [{ "type": "text", "text": err }],
                 "isError": true,
             })),
         }
+    }
+
+    /// Screen-off mode is handled by the power package; every other device tool
+    /// first wakes a sleeping device and refuses on a locked one.
+    async fn guarded_dispatch(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        if name == ScreenOffTool::NAME {
+            let res = ScreenOffTool::call(&self.power, &self.adb, args).await?;
+            return Ok(json_result(&res));
+        }
+        if needs_awake_device(name) {
+            if let Some(serial) = args.get("device_serial").and_then(Value::as_str) {
+                self.power.ensure_ready(&self.adb, serial).await?;
+            }
+        }
+        self.dispatch_tool(name, args).await
     }
 
     async fn dispatch_tool(&self, name: &str, args: &Map<String, Value>) -> Result<Value, String> {
@@ -296,6 +323,18 @@ impl McpServer {
             other => Err(format!("Unknown tool: {other}")),
         }
     }
+}
+
+fn needs_awake_device(name: &str) -> bool {
+    name != "devices" && name != ScreenOffTool::NAME
+}
+
+fn all_tool_definitions() -> Value {
+    let mut tools = tool_definitions();
+    if let Some(list) = tools.as_array_mut() {
+        list.push(ScreenOffTool::definition());
+    }
+    tools
 }
 
 fn text_result(text: &str) -> Value {
@@ -644,6 +683,15 @@ fn tool_definitions() -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn power_guard_skips_listing_and_mode_tools() {
+        assert!(!needs_awake_device("devices"));
+        assert!(!needs_awake_device(ScreenOffTool::NAME));
+        assert!(needs_awake_device("screenshot"));
+        assert!(needs_awake_device("tap"));
+        assert!(needs_awake_device("hierarchy"));
+    }
+
     #[tokio::test]
     async fn initialize_and_list_tools() {
         let srv = McpServer::new();
@@ -658,6 +706,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
+        assert!(tools.iter().any(|t| t["name"] == ScreenOffTool::NAME));
     }
 }
