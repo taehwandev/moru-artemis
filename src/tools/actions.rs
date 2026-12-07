@@ -3,7 +3,10 @@
 // callers/tests: tools/mod.rs, mod tests; verification: cargo test tools + cross-platform scenario.
 //! Each shared tool, implemented for Android (adb) and iOS (simctl/devicectl + runner).
 
+use std::time::Duration;
+
 use serde_json::{json, Map, Value};
+use tokio::time::{sleep, Instant};
 
 use super::{
     android::Android,
@@ -356,10 +359,25 @@ async fn assert(
                 .get("value")
                 .and_then(Value::as_str)
                 .ok_or("value is required")?;
-            let found = query(ctx, target, false, wait)
-                .await?
-                .unwrap_or(Value::Null);
-            let actual = shown_text(&found);
+            let deadline = Instant::now() + Duration::from_millis(wait);
+            let mut found = Value::Null;
+            let mut actual = None;
+            loop {
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                if let Some(el) = query(ctx, target, false, remaining).await? {
+                    actual = shown_text(&el);
+                    found = el;
+                    if actual.as_deref() == Some(want) {
+                        break;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                sleep(Duration::from_millis(120)).await;
+            }
             (
                 actual.as_deref() == Some(want),
                 json!({"element": found, "actual": actual}),
@@ -420,5 +438,9 @@ mod tests {
             Some("Send")
         );
         assert_eq!(shown_text(&Value::Null), None);
+        assert_eq!(
+            shown_text(&json!({"value": "안녕하세요 모루", "label": ""})).as_deref(),
+            Some("안녕하세요 모루")
+        );
     }
 }

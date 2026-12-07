@@ -6,6 +6,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use image::ImageFormat;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,6 +18,8 @@ use tokio::time::{sleep, timeout};
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const U2_DEVICE_PORT: u16 = 9008;
+const CLIPBOARD_HELPER_JAR: &[u8] = include_bytes!("../assets/moru-clipboard-helper.jar");
+const CLIPBOARD_HELPER_CLASS: &str = "moru.artemis.ClipboardText";
 
 #[derive(Debug, Clone)]
 pub struct AdbClient {
@@ -23,6 +27,7 @@ pub struct AdbClient {
     host: Option<String>,
     port: Option<String>,
     hierarchy_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    clipboard_ready: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl Default for AdbClient {
@@ -43,6 +48,7 @@ impl AdbClient {
             host,
             port,
             hierarchy_locks: Arc::new(Mutex::new(HashMap::new())),
+            clipboard_ready: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -335,14 +341,70 @@ impl AdbClient {
         let serial = Self::validate_serial(serial)?;
         if clear_existing {
             let _ = self
-                .shell(&serial, "input keycombination 113 29 && input keyevent 67", 10)
+                .shell(
+                    &serial,
+                    "input keycombination 113 29 && sleep 0.08 && input keyevent 67",
+                    10,
+                )
                 .await;
         }
         if !text.is_empty() {
-            let escaped = escape_adb_text(text);
-            let cmd = format!("input text '{escaped}'");
-            self.shell(&serial, &cmd, 15).await?;
+            if needs_unicode_input(text) {
+                self.input_unicode_text(&serial, text).await?;
+            } else {
+                let escaped = escape_adb_text(text);
+                let cmd = format!("input text '{escaped}'");
+                self.shell(&serial, &cmd, 15).await?;
+            }
         }
+        Ok(())
+    }
+
+    async fn ensure_clipboard_helper(&self, serial: &str) -> Result<String, String> {
+        let remote = clipboard_helper_remote_path();
+        if self
+            .clipboard_ready
+            .lock()
+            .await
+            .get(serial)
+            .copied()
+            .unwrap_or(false)
+        {
+            return Ok(remote);
+        }
+        let present = self
+            .shell(serial, &format!("ls {remote} 2>/dev/null"), 10)
+            .await
+            .map(|o| o.trim() == remote)
+            .unwrap_or(false);
+        if !present {
+            let _ = self
+                .shell(serial, "rm -f /data/local/tmp/moru-artemis-clipboard-*.jar", 10)
+                .await;
+            let local = std::env::temp_dir().join(format!(
+                "moru-artemis-clipboard-{}.jar",
+                std::process::id()
+            ));
+            std::fs::write(&local, CLIPBOARD_HELPER_JAR)
+                .map_err(|e| format!("failed to stage clipboard helper: {e}"))?;
+            let pushed = self.push(serial, &local, &remote).await;
+            let _ = std::fs::remove_file(&local);
+            pushed?;
+        }
+        self.clipboard_ready
+            .lock()
+            .await
+            .insert(serial.to_string(), true);
+        Ok(remote)
+    }
+
+    async fn input_unicode_text(&self, serial: &str, text: &str) -> Result<(), String> {
+        let remote = self.ensure_clipboard_helper(serial).await?;
+        let payload = encode_clipboard_payload(text);
+        let cmd = format!("CLASSPATH={remote} app_process / {CLIPBOARD_HELPER_CLASS} set {payload}");
+        let out = self.shell(serial, &cmd, 15).await?;
+        parse_clipboard_helper_output(&out)?;
+        self.shell(serial, "input keyevent 279", 10).await?;
         Ok(())
     }
 
@@ -545,6 +607,43 @@ fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Returns true when `adb shell input text` cannot transmit `text` faithfully
+/// (any non-ASCII code point such as Hangul, or control characters like newline).
+pub fn needs_unicode_input(text: &str) -> bool {
+    !text.is_ascii() || text.chars().any(|c| c.is_control())
+}
+
+/// Base64-encode UTF-8 text so it passes cleanly through `adb shell` to the
+/// on-device clipboard helper with no shell-quoting edge cases.
+pub fn encode_clipboard_payload(text: &str) -> String {
+    BASE64.encode(text.as_bytes())
+}
+
+fn clipboard_helper_remote_path() -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in CLIPBOARD_HELPER_JAR {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("/data/local/tmp/moru-artemis-clipboard-{hash:08x}.jar")
+}
+
+fn parse_clipboard_helper_output(out: &str) -> Result<(), String> {
+    let line = out
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.starts_with("ok ") {
+        Ok(())
+    } else {
+        Err(format!(
+            "clipboard helper failed: {}",
+            if line.is_empty() { "no output" } else { line }
+        ))
+    }
+}
+
 fn escape_adb_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for ch in input.chars() {
@@ -589,5 +688,30 @@ mod tests {
 
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"resul\r\n8\r\nt\":\"ok\"}\r\n0\r\n\r\n";
         assert_eq!(extract_http_body(chunked).unwrap(), b"{\"result\":\"ok\"}");
+    }
+
+    #[test]
+    fn unicode_detection_and_clipboard_encoding_preserve_nfc_hangul() {
+        assert!(!needs_unicode_input("Moru 123!"));
+        assert!(needs_unicode_input("안녕하세요 모루"));
+        assert!(needs_unicode_input("Moru 테스트 123"));
+        assert!(needs_unicode_input("line1\nline2"));
+
+        for sample in ["안녕하세요 모루", "Moru 테스트 123", "a'b\"c\\d $HOME"] {
+            let encoded = encode_clipboard_payload(sample);
+            assert!(encoded.is_ascii());
+            let decoded = String::from_utf8(BASE64.decode(&encoded).unwrap()).unwrap();
+            assert_eq!(decoded, sample);
+        }
+
+        assert_eq!(escape_adb_text("hello world"), "hello%sworld");
+        assert!(parse_clipboard_helper_output("ok bytes=22\n").is_ok());
+        assert!(parse_clipboard_helper_output("error java.lang.SecurityException\n").is_err());
+        assert!(parse_clipboard_helper_output("").is_err());
+        let path = clipboard_helper_remote_path();
+        assert!(
+            path.starts_with("/data/local/tmp/moru-artemis-clipboard-") && path.ends_with(".jar")
+        );
+        assert_eq!(&CLIPBOARD_HELPER_JAR[..2], b"PK");
     }
 }

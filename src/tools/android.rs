@@ -74,12 +74,9 @@ impl Android<'_> {
         clear: bool,
         submit: bool,
     ) -> Result<(), String> {
-        if !text.is_ascii() {
-            return Err("Android typing supports ASCII text through adb input".into());
-        }
         if let Some((x, y)) = at {
             self.0.tap(serial, x, y).await?;
-            sleep(Duration::from_millis(400)).await;
+            sleep(Duration::from_millis(250)).await;
         }
         self.0.input_text(serial, text, clear).await?;
         if submit {
