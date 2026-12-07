@@ -32,6 +32,9 @@ pub(crate) struct Flow {
     pub name: String,
     /// The device the flow was recorded on; replay may target another.
     pub device: String,
+    /// The app the steps targeted, filled into replayed steps that omit `app`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     pub steps: Vec<Step>,
 }
 
@@ -45,6 +48,7 @@ impl Recorder {
         self.0 = Some(Flow {
             name: name.into(),
             device: String::new(),
+            app: None,
             steps: vec![],
         });
         Ok(())
@@ -54,10 +58,13 @@ impl Recorder {
         self.0.is_some()
     }
 
-    pub fn push(&mut self, device: &str, tool: &str, args: Map<String, Value>) {
+    pub fn push(&mut self, device: &str, app: Option<&str>, tool: &str, args: Map<String, Value>) {
         if let Some(flow) = self.0.as_mut() {
             if flow.device.is_empty() {
                 flow.device = device.into();
+            }
+            if flow.app.is_none() {
+                flow.app = app.map(str::to_string);
             }
             flow.steps.push(Step {
                 tool: tool.into(),
@@ -128,11 +135,12 @@ mod tests {
         assert!(rec.stop().await.is_err());
         rec.start("smoke").unwrap();
         let args = json!({"text": "Settings"}).as_object().unwrap().clone();
-        rec.push("emulator-5554", "tap", args.clone());
+        rec.push("emulator-5554", Some("a.b"), "tap", args.clone());
         let (_, count) = rec.stop().await.unwrap();
         assert_eq!(count, 1);
         let flow = load("smoke").await.unwrap();
         assert_eq!(flow.device, "emulator-5554");
+        assert_eq!(flow.app.as_deref(), Some("a.b"));
         assert_eq!(
             flow.steps,
             vec![Step {

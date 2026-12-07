@@ -96,12 +96,13 @@ impl Tools {
         let device = device_arg(args)?.to_string();
         let platform = Platform::parse(&device);
         let aim = self.resolve_aim(&device, args).await?;
+        let app = self.app_arg(&device, args).await;
         let ctx = actions::Ctx {
             adb,
             ios: &self.ios,
             platform: &platform,
             device: &device,
-            app: self.app_arg(&device, args).await,
+            app: app.clone(),
         };
         let result = actions::run(&ctx, name, args, aim.as_ref()).await?;
         let mut state = self.state.lock().await;
@@ -114,9 +115,12 @@ impl Tools {
             }
         }
         if state.recorder.is_recording() && flow::RECORDED.contains(&name) && result.passed {
-            state
-                .recorder
-                .push(&device, name, recorded_args(args, aim.as_ref()));
+            state.recorder.push(
+                &device,
+                app.as_deref(),
+                name,
+                recorded_args(args, aim.as_ref()),
+            );
         }
         Ok(result.value)
     }
@@ -205,6 +209,9 @@ impl Tools {
         for step in &flow.steps {
             let mut step_args = step.args.clone();
             step_args.insert("device".into(), json!(device));
+            if let Some(app) = &flow.app {
+                step_args.entry("app").or_insert_with(|| json!(app));
+            }
             let started = Instant::now();
             let outcome = Box::pin(self.call(adb, &step.tool, &step_args)).await;
             let ms = started.elapsed().as_millis() as u64;
