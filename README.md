@@ -4,7 +4,7 @@ Host-driven Android and iOS (Simulator and device) MCP server written in Rust (A
 
 > **Legacy Python fork:** The original Python fork of `google/artemis` (including the autonomous agent, web UI, and `moru_mcp.py`) is preserved on the `python` branch (`python-archive` tag).
 
-`moru-artemis` exposes Android device observation, UI element targeting, baseline/current comparison, and graphics performance tools over **stdio MCP** so your host AI client (Codex, Claude Code, Antigravity, etc.) drives the device directly without a separate model API key.
+`moru-artemis` exposes one tool set for Android and iOS (Simulator and physical device): compact element snapshots with refs, tap/type/scroll/wait/assert, opt-in flow record and replay, plus Android-only baseline/current comparison, graphics performance and screen-off tools over **stdio MCP** so your host AI client (Codex, Claude Code, Antigravity, etc.) drives the device directly without a separate model API key.
 
 ## Quick Start
 
@@ -28,7 +28,7 @@ Configure your MCP host to run the compiled binary over `stdio`:
 
 - **command:** `/abs/path/to/moru-artemis/target/release/moru-artemis`
 - **args:** `[]`
-- **optional env:** `ADB_HOST`, `ADB_PORT`, `ADB_PATH`
+- **optional env:** `ADB_HOST`, `ADB_PORT`, `ADB_PATH`; `ARTEMIS_TOOLSETS=flow` for flow tools; `ARTEMIS_IOS_DEVELOPMENT_TEAM`, `ARTEMIS_IOS_IDLE_SECS`, `ARTEMIS_IOS_RUNNER_CACHE`, `ARTEMIS_IOS_QUIESCENCE` for iOS
 
 See [MORU-MCP.md](MORU-MCP.md) for the full tool reference and host contract.
 

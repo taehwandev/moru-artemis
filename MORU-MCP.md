@@ -6,7 +6,7 @@ endorsed, or sponsored by Google. The original Python fork is preserved on the `
 branch (`python-archive` tag).
 
 The host reasons about screenshots and UI elements; `moru-artemis` executes explicit
-device operations via `adb`. No Gemini, OpenAI, or Anthropic API key is required.
+device operations via `adb` on Android and an XCUITest runner on iOS. No Gemini, OpenAI, or Anthropic API key is required.
 
 Artemis derives parts of its device layer from [Mobile-Use](https://github.com/minitap-ai/mobile-use)
 by **Minitap, Inc.** (Apache-2.0); this project credits Minitap, Inc. for that work. See `NOTICE`.
@@ -29,35 +29,76 @@ Keep machine-specific paths and device serials out of committed configuration.
 
 ## Available tools
 
-### Read-only observation tools
+One tool set drives Android and iOS. Every device tool takes `device`, an id
+from `devices`: an iOS Simulator UUID or a device hardware UDID goes to the iOS
+backend, and any other id (an ADB serial) goes to Android.
+
+### Cross-platform tools
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `devices` | None | JSON `devices` (`id`, `platform`, and for iOS `kind`, `name`, `state`) plus `notes` for an unavailable backend |
+| `launch_app` | `app` (Android package or iOS bundle id) | Launches it; later calls on that device default `app` to it |
+| `screenshot` | None | An image (JPEG on Android, PNG on iOS) |
+| `snapshot` | optional `full` | Interactive elements, one line each: `@e3 [button] "Send" #send-button @366,554 58x34`; `full: true` lists every element |
+| `tap` | target | Taps one hittable match or a point |
+| `type` | `value`, optional target, `clear`, `submit` | Types into the target, else the focused field |
+| `scroll` | `direction` (`up`/`down`/`left`/`right`), or `from`/`to` `[x, y]`; optional target | Scrolls inside the target or the largest scrollable area |
+| `wait` | target, optional `state` (`present`/`absent`), `timeout_ms` | Waits up to `timeout_ms` (default 5,000, max 30,000) |
+| `assert` | target, `condition` (`exists`/`not_exists`/`text_equals`), `value` for `text_equals`, optional `timeout_ms` | `passed`; a failure is a tool error that carries a screenshot and the compact snapshot |
+| `press_key` | `key`: `home`, `back` (Android), `enter`, or an Android `KEYCODE_*` | Presses it |
+
+A **target** is one of:
+
+- `ref`: `@eN` from the latest `snapshot` of that device. A ref resolves to the
+  element's locator, so it still works after the screen re-renders.
+- `id`: an iOS accessibility identifier or an Android resource-id (full, or the
+  part after `:id/`).
+- `text`: an iOS label or value, or Android text or content-desc.
+- `predicate` (iOS only): a restricted NSPredicate: comparisons such as `==`, `CONTAINS`
+  or `BEGINSWITH` on `identifier`, `label`, `value`, `title`,
+  `placeholderValue`, `elementType`, `isEnabled`, `isSelected` or `hasFocus`,
+  joined with `AND`/`OR`.
+- `resource_id` (Android only): the exact resource-id.
+- `type` (`button`, `textfield`, `switch`, …) with an optional zero-based `index`.
+- `x`/`y`: iOS points or Android pixels, as printed in the snapshot.
+
+The legacy argument names `device_serial` and `package_name` are still accepted.
+
+### Opt-in tools
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `flow_record` | `action` (`start`/`stop`), `name` for start | Records each passing `launch_app`, `tap`, `type`, `scroll`, `wait`, `assert` and `press_key` call |
+| `flow_replay` | `name`, optional `device` | Replays the steps in order and stops at the first failure |
+
+Set `ARTEMIS_TOOLSETS=flow` to list them. A flow stores locators instead of refs,
+plus the app it ran, so a flow recorded on Android replays on iOS when the
+locators match. Flows are JSON files in `ARTEMIS_FLOW_DIR` (default
+`~/.moru-artemis/flows`).
+
+### Android-only tools
 | Tool | Purpose |
 | --- | --- |
-| `devices` | List connected ADB device serials |
-| `screenshot` | Capture current screen as a JPEG MCP image |
-| `hierarchy` | Dump and filter UI hierarchy JSON (bounded to 4096 bytes when filtered) |
-| `wait_for_element` | Poll for `present`, `absent`, `enabled`, `disabled`, `focused`, `checked`, `selected`, or `stable` |
 | `capture_baseline` | Capture an in-memory reference screenshot + UI hierarchy |
 | `compare_current` | Compute `pixel_delta` and `semantic_delta` against the baseline |
-
-### Action & performance tools
-| Tool | Purpose |
-| --- | --- |
-| `tap` | Tap screen pixel coordinates |
-| `swipe` | Swipe between coordinates with `duration_ms` |
-| `input_text` | Focus coordinates and type text |
-| `press_key` | Send an Android keycode (`KEYCODE_BACK`, `KEYCODE_ENTER`, etc.) |
-| `launch_app` | Launch an installed Android package |
-| `tap_element` | Tap one exact UI selector match |
-| `tap_element_and_wait` | Tap one exact match and wait for an expected UI state |
-| `input_element` | Focus and type into one exact UI selector match |
-| `scroll_to_element` | Bounded swipe loop until an exact selector appears |
 | `perf_frame_stats` | Read or reset `dumpsys gfxinfo` frame statistics |
 | `record_frames` | Record screen via `screenrecord` + `ffmpeg` and return a PNG contact sheet |
-
-### Device power tools
-| Tool | Purpose |
-| --- | --- |
 | `screen_off_mode` | `enabled: true` turns only the display panel off while the device stays awake; `enabled: false` restores it; omit `enabled` to read `{screen_off_mode, panel, wakefulness, keyguard_locked}` |
+
+Android typing uses `adb shell input text`, which takes ASCII only. Android
+snapshots use `uiautomator dump`, about 2 s per call.
+
+#### Changes from the Android-only tool set
+
+- `tap` takes a target instead of only coordinates; `input_text`/`input_element`
+  became `type` (the typed string is `value`); `swipe`/`scroll_to_element`
+  became `scroll`; `wait_for_element` became `wait`; `hierarchy` became
+  `snapshot` with `full: true`.
+- `devices` returns JSON for both platforms instead of a list of serials.
+- The `ios_*` tools are gone; use the shared tools with an iOS `device`.
+- The old Android tool names (`hierarchy`, `wait_for_element`, `swipe`,
+  `input_text`, `tap_element`, `tap_element_and_wait`, `input_element`,
+  `scroll_to_element`) are no longer listed but still answer calls, so existing
+  scripts keep working.
 
 #### Screen-off (panel-off) mode
 
@@ -94,44 +135,33 @@ cached for one second per device.
 
 Use macOS with full Xcode selected. Simulators need an installed iOS Simulator
 runtime; a physical iPhone or iPad must be paired with this Mac, unlocked, and
-have Developer Mode on. Keep the source checkout available to the server so it
-can build the bundled XCTest runner on the first accessibility call. A relocated
-installation can set `ARTEMIS_IOS_RUNNER_PROJECT` to the absolute path of
-`ios/ArtemisRunner.xcodeproj`.
+have Developer Mode on. Install the target app first. The app does not need to
+be in the foreground: every call except `press_key` brings it forward.
 
-Call `ios_devices`; it returns `simulators` and paired physical `devices`. Boot
-the chosen Simulator or connect the device, and install the target app before
-calling the other tools. Every device operation takes the full `udid` from that
-list: a Simulator UUID or a device hardware UDID. The app needs to be in the
-foreground for accessibility operations. Use app-authored accessibility
-identifiers, for example SwiftUI `.accessibilityIdentifier("continue")`; system
-controls may also expose one, such as an SF Symbol name.
-
-| Tool | Additional arguments | Result |
-| --- | --- | --- |
-| `ios_devices` | None | Available Simulators and paired devices with UDIDs |
-| `ios_launch_app` | `bundle_id` | The launched app and target |
-| `ios_screenshot` | None | PNG MCP image |
-| `ios_find_element` | `bundle_id`, `accessibility_id` | `found` and, for a match, `hittable` |
-| `ios_tap_element` | `bundle_id`, `accessibility_id` | `tapped` for one hittable match |
-| `ios_wait_for_element` | `bundle_id`, `accessibility_id`, optional `timeout_ms` | `found` within the requested presence wait |
-
-Waits default to 3,000 ms and accept 0–10,000 ms. The wait applies to the
-element query after the runner starts. A missing element returns `found: false`
-for lookups and waits. Duplicate matches and non-hittable taps return tool errors.
-
-The server keeps one XCUITest session warm for repeated calls to the same
-target. The runner serves one authenticated TCP connection: on loopback for a
-Simulator, and through the CoreDevice tunnel for a device. Switching target or
-leaving the runner idle for 85 seconds starts a new session on the next
-accessibility call. XCUITest evaluates the targeted query in-process. Screenshot
-capture and app launch use `simctl` or `devicectl` and are separate tools. A
-timed-out tap is never automatically replayed. The runner writes temporary build
-logs on the host and may remain installed as a test runner app.
+The XCUITest runner sources are embedded in the binary, so no source checkout is
+needed at run time. The first call for a platform builds the runner once with
+`xcodebuild build-for-testing` into `~/Library/Caches/moru-artemis/runner`
+(override with `ARTEMIS_IOS_RUNNER_CACHE`); later sessions start from the cached
+`.xctestrun` with `test-without-building`. A new Xcode version or runner source
+change builds a fresh cache entry.
 
 On a device the runner is signed automatically (`-allowProvisioningUpdates`)
 with the single development team signed in to Xcode. With several teams, set
-`ARTEMIS_IOS_DEVELOPMENT_TEAM` to the 10-character team ID. The first device
-session builds, signs and installs the runner; the device listens on a random
-port in 49152–65151 that only accepts the per-session token. The Android tools
-retain their existing names and ADB arguments.
+`ARTEMIS_IOS_DEVELOPMENT_TEAM` to the 10-character team ID. The device listens
+on a random port in 49152–65151, reached through the CoreDevice tunnel, and only
+accepts the per-session token. A Simulator runner listens on loopback.
+
+The server keeps one runner session per device, started on the first call, so
+several devices can be driven at once. A session ends after
+`ARTEMIS_IOS_IDLE_SECS` (default 600) seconds without calls, and the next call
+starts a new one. A timed-out tap is never replayed.
+
+The runner skips XCUITest's wait for the app to go idle, which can take seconds
+in apps with continuous animation; it instead waits for two snapshots 250 ms
+apart to agree (at most 1.5 s) after every action and before `snapshot`. Set
+`ARTEMIS_IOS_QUIESCENCE=wait` to restore XCUITest's wait.
+
+Screenshots and launches use `simctl` or `devicectl`. Use app-authored
+accessibility identifiers where possible, for example SwiftUI
+`.accessibilityIdentifier("continue")`; system controls may also expose one,
+such as an SF Symbol name.
