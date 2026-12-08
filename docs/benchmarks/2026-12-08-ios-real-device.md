@@ -278,3 +278,181 @@ Moru app.
    2,880.8 ms on the Simulator, clear included). `Appium` was fastest (1,225.8 ms and 937.2 ms,
    clear included). On the iPhone, `moru-artemis`'s mean `tap` (1,224.2 ms) was also the slowest
    of the three.
+
+## After optimization (same day, same devices and harness)
+
+The `moru-artemis` rows above were re-run after the iOS changes in commits `59b11c4` through
+`285a005` (release build of `285a005`; the crate version is still 26.50.1). The last fix,
+`09d6570`, was checked with one more run per target (see "Final code"). The scenario, the
+benchmark script, the devices, the app and its screens are the same as above. `mobile-mcp` and
+`Appium` were **not** re-run; comparisons below use their rows in "Results".
+
+### Where the time went (`ARTEMIS_IOS_TRACE=1`)
+
+`ARTEMIS_IOS_TRACE` (added in `59b11c4`) logs the host round trip and the runner's phase
+timestamps for each runner request. One traced iteration per target (the third of three), in ms.
+Phase values are milliseconds since the runner parsed the request.
+
+| Target | Step | Client | Runner phases, before | Client | Runner phases, after |
+| --- | --- | ---: | --- | ---: | --- |
+| Simulator | `tap` | 695.4 | resolve 32.7, hittable 196.6, tap 610.3, done 695.0 | 359.2 | resolve 32.6, hittable 76.1, tap 358.3, done 358.3 |
+| Simulator | `type` | 2,778.9 | resolve 38.2, hittable 232.0, tap 674.3, focus 1,312.0, clear 2,279.1, typeText 2,694.8, done 2,778.4 | 561.2 | clear 286.2, typeText 532.4, done 560.6 |
+| Simulator | `assert` | 178.8 | done 178.3 | 56.1 | resolve 34.0, describe 55.6 |
+| Simulator | `scroll` | 970.9 | done 965.1 | 749.5 | locate 79.8, drag 749.0 |
+| iPhone | `tap` | 1,299.5 | resolve 73.7, hittable 344.8, tap 1,211.8, done 1,297.3 | 599.1 | resolve 94.1, hittable 308.8, tap 592.1 |
+| iPhone | `type` | 4,629.1 | resolve 116.3, hittable 644.8, tap 1,371.3, focus 2,101.5, clear 3,913.3, typeText 4,440.3, done 4,626.5 | 908.3 | clear 469.6, typeText 726.7, done 902.0 |
+| iPhone | `assert` | 661.1 | done 659.6 | 222.0 | resolve 114.6, describe 216.8 |
+| iPhone | `scroll` | 1,790.0 | done 1,787.0 | 818.3 | locate 196.5, drag 815.0 |
+
+Across all 164 traced requests that reused a running runner, client time minus the runner's `done`
+was 0.3–19.2 ms. That gap covers the MCP server, JSON and TCP (the CoreDevice tunnel on the iPhone). The rest of the time was spent inside
+XCUITest calls in the runner.
+
+Single-call probes in the runner (two runs per target, ms):
+
+| Call | Simulator | iPhone |
+| --- | ---: | ---: |
+| public `XCUICoordinate.tap()` on an element | 444–477 | 648–669 |
+| one synthesized touch (`_XCT_synthesizeEvent:completion:`) | 282–314 | 277–288 |
+| public `typeText` of 8 deletes + `안녕하세요 모루` | 529–538 | 642–668 |
+| one synthesized text event, same keys, 240 chars/s | 280 | 284–286 |
+| one synthesized text event, 1 character | 217–218 | 222–223 |
+| keyboard Clear key (HID 0x07/0x9C) | 235–610 | 228–230 |
+| `hasKeyboardFocus` predicate over all descendants (1 s wait) | 1,051–1,066 | 1,207–1,216 |
+| one element attribute (`frame`, `isHittable`, `value`, focus) | 19–50 | 42–110 |
+| public drag `press(forDuration:thenDragTo:)` | 871–887 | 1,380–1,390 |
+
+In every synthesized-text probe, the field value afterwards was exactly `안녕하세요 모루`.
+
+### What changed
+
+| Commit | Change |
+| --- | --- |
+| `59b11c4` | `ARTEMIS_IOS_TRACE` per-phase timings |
+| `beb819f` | tap is one synthesized touch at the already-read frame. The public tap is the fallback when a private selector is missing or the app is not in portrait. The last `isHittable`/frame result is kept instead of being read again, and the 80 ms sleep after a tap was removed. |
+| `4b4280a`, `8317e5c` | type: a located text input polls its own `hasKeyboardFocus`. Deletes and text go out as one synthesized text event at 240 chars/s. With `clear`, a value that does not match is cleared from the trailing edge and retyped. A placeholder counts as empty. |
+| `15d753f` | scroll is one synthesized drag (0.05 s press, 0.3 s travel) over the on-screen part of the largest scroll container |
+| `d2b68f9`, `b202abf` | `launch_app` sends `activate` through a live runner session instead of spawning `simctl`/`devicectl`. `activate()` is always called, because `app.state` still reported `runningForeground` after the Home button. |
+| `8a8ceba` | `wait`/`assert` describe the element from one snapshot instead of six property reads |
+| `17ba427` | type with `clear` on a located text input that already has keyboard focus: no second tap; the keyboard Clear key empties the field |
+| `b7171f9` | type without a target finds the focused field in one app snapshot instead of a predicate query |
+| `285a005` | `assert` skips the `isHittable` query. `wait` still returns `hittable`. |
+| `09d6570` | A synthesized event that was sent and failed returns an error instead of being replayed through the public API. A field found in the app snapshot must report focus itself before it is used. |
+
+### Results after optimization
+
+Mean ms over 10 iterations; cold start in ms. "Before" is the `moru-artemis` row in "Results".
+
+| Target | Run | Cold start | `launch_app` | `snapshot` | `tap` | `type` | `assert` | `scroll` | 10x pass | Korean exact |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| iPhone | before | 320 | 232.7 | 891.8 | 1,224.2 | 4,538.8 | 643.2 | 1,599.7 | 10/10 | 10/10 |
+| iPhone | after, run 1 | 214 | 68.2 | 1,703.8 | 824.4 | 868.8 | 192.1 | 781.1 | 9/10 | 10/10 |
+| iPhone | after, run 2 | 239 | 69.3 | 1,126.1 | 522.9 | 871.0 | 190.3 | 781.9 | 10/10 | 10/10 |
+| Simulator | before | 991 | 257.0 | 1,911.5 | 657.5 | 2,880.8 | 183.3 | 733.4 | 10/10 | 10/10 |
+| Simulator | after | 664 | 28.7 | 1,936.8 | 365.8 | 562.8 | 56.2 | 751.1 | 10/10 | 10/10 |
+
+`snapshot` without iteration 1 (iteration 1 starts the runner): iPhone 643.0 before, 906.8
+(run 1) and 903.4 (run 2) after; Simulator 875.9 before, 915.4 after.
+
+#### `moru-artemis` raw after optimization, real, run 2, ms
+
+- `launch_app`: `[197.2, 56.6, 50.8, 67.8, 54.0, 50.0, 43.5, 55.0, 66.2, 52.3]`
+- `snapshot`: `[3130.5, 1070.5, 871.7, 861.9, 825.0, 1129.9, 840.9, 814.9, 841.0, 875.0]`
+- `tap`: `[562.1, 486.3, 530.8, 498.5, 525.0, 499.7, 527.1, 500.0, 538.6, 561.3]`
+- `type`: `[906.4, 828.8, 902.6, 868.8, 873.8, 864.2, 876.0, 846.2, 873.0, 870.7]`
+- `assert`: `[232.2, 175.0, 196.1, 173.3, 200.3, 201.5, 162.2, 148.8, 203.8, 209.6]`
+- `scroll`: `[792.3, 768.8, 795.2, 759.9, 805.0, 749.9, 793.7, 746.9, 814.0, 793.6]`
+- pass per iteration: `[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]`
+
+#### `moru-artemis` raw after optimization, real, run 1, ms
+
+- `launch_app`: `[193.7, 43.9, 44.1, 60.6, 65.9, 57.6, 56.9, 48.8, 53.6, 56.8]`
+- `snapshot`: `[8876.7, 1097.0, 817.7, 854.9, 828.1, 820.5, 1157.9, 850.5, 893.3, 841.3]`
+- `tap`: `[3519.2, 488.2, 547.2, 496.2, 519.4, 514.2, 540.5, 529.1, 581.3, 508.1]`
+- `type`: `[1019.2, 847.8, 879.1, 867.6, 861.3, 847.4, 843.7, 831.3, 861.3, 828.9]`
+- `assert`: `[197.3, 191.2, 214.3, 154.4, 206.2, 199.2, 200.9, 165.2, 202.2, 190.4]`
+- `scroll`: `[786.7, 774.4, 779.1, 770.7, 786.8, 762.9, 798.4, 788.2, 785.9, 777.7]`
+- pass per iteration: `[0, 1, 1, 1, 1, 1, 1, 1, 1, 1]`
+  - iter 1 `snapshot`: `XCUITest runner connection failed (Connection reset by peer (os error 54))`.
+    This was the first session after the runner was rebuilt for `285a005`. The runner's xcodebuild
+    log shows its test started and passed 0.037 s later. The next call (`tap`, 3,519.2 ms)
+    started a new runner, and every later step passed. The cause was not found. Run 2, with the
+    cached runner, passed 10/10.
+
+#### `moru-artemis` raw after optimization, sim, ms
+
+- `launch_app`: `[206.7, 7.2, 9.6, 8.5, 8.6, 12.2, 8.1, 8.2, 9.8, 8.1]`
+- `snapshot`: `[11128.7, 918.2, 906.6, 916.2, 907.3, 916.8, 908.6, 914.6, 926.3, 924.3]`
+- `tap`: `[369.1, 365.4, 368.6, 364.8, 367.2, 364.7, 362.3, 365.0, 367.7, 363.0]`
+- `type`: `[586.1, 562.2, 553.6, 566.0, 562.2, 559.3, 562.6, 560.5, 558.8, 557.1]`
+- `assert`: `[58.2, 57.2, 58.4, 55.1, 54.6, 55.0, 55.1, 54.3, 56.2, 58.2]`
+- `scroll`: `[761.6, 750.9, 751.7, 749.1, 750.1, 747.8, 749.5, 749.4, 751.6, 749.9]`
+- pass per iteration: `[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]`
+- Iteration 1 `snapshot` includes building the runner for `285a005`. No Simulator session ran
+  between that source change and this run. An earlier run of `b7171f9` with a cached runner
+  measured 5,474 ms for the same step.
+
+#### Final code (`09d6570`)
+
+`09d6570` changes only failure handling and the no-target type lookup, which the scenario does
+not use. After it, the same scenario ran once more on each target:
+
+| Target | `launch_app` | `snapshot` | `tap` | `type` | `assert` | `scroll` | 10x pass | Korean exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| iPhone | 70.0 | 1,744.6 | 507.9 | 865.5 | 173.5 | 770.4 | 10/10 | 10/10 |
+| Simulator | 29.0 | 1,353.6 | 383.0 | 568.5 | 57.0 | 752.7 | 10/10 | 10/10 |
+
+On the iPhone, iteration 1's `snapshot` (9,547.8 ms) includes rebuilding the runner. On the
+Simulator it took 5,498.4 ms, with the runner already built. Without iteration 1, `snapshot`
+averaged 877.6 ms on the iPhone and 893.1 ms on the Simulator.
+
+### Checks beyond the scenario
+
+- Type variants (tap then clear, append, type without a target with clear, clear to `""`, restore):
+  6/6 on both targets. On a relaunched Simulator composer that started without focus: clear on an
+  empty field, append, and clear on a focused field passed 4/4.
+- Scroll: full snapshots before and after each `scroll` differed for `down` and `up` on both
+  targets. Each pair that did not differ was at the edge of the content.
+- `launch_app` after the Home button brought the app to the front on both targets (screenshots
+  via `simctl`/`devicectl`). It took 18 ms on the Simulator and 102 ms on the iPhone.
+- `wait` results still include `hittable`; `assert` results do not.
+
+### What is left, and why
+
+- **Synthesized event floor.** One synthesized touch took 277–314 ms, and one synthesized
+  1-character text event took 217–223 ms, on both targets. `WebDriverAgent` and the
+  `mobile-mcp` device agent (`devicekit-ios`) send events through the same
+  `_XCT_synthesizeEvent:completion:` call. No lower-latency input path for an XCUITest runner
+  was found; whether one exists was not established.
+- **Accessibility queries.** Each element attribute read cost 19–50 ms on the Simulator and
+  42–110 ms on the iPhone. `tap` still makes a lookup, an `isHittable` check and, right after an
+  action, a frame-stability check before the touch. The stability check was kept because an
+  element can still be moving right after an action.
+- **`snapshot` after an action.** Traced `snapshot` calls fell into two groups. The fast group
+  took 77–98 ms on the Simulator and 145–187 ms on the iPhone. The slow group took 294–1,133 ms
+  and 465–883 ms. In the scenario, `snapshot` runs within 0.8 s of the
+  scroll, so the runner waits until two snapshots 120 ms apart agree, for at most 0.8 s. On the
+  Simulator, a trace of that wait showed element frames still changing between snapshots. This wait was kept on
+  purpose; removing it would report a screen that is still moving. With `launch_app` now ~55 ms on
+  the iPhone instead of ~230 ms, `snapshot` starts sooner after the scroll. On the iPhone,
+  the mean of `scroll` + `launch_app` + `snapshot` over iterations 2–10 went from 2,456 ms before
+  to 1,739 ms after (run 2).
+- **`scroll` versus `mobile-mcp`.** The synthesized drag has a 0.05 s press plus 0.3 s of finger
+  travel. A shorter travel would be faster, but it changes the fling. How far the content moves
+  compared with the old public drag was not measured (the Simulator list was at its content
+  edge after about 50 points in both variants).
+- **Runner start.** The first runner request in a session took 3.1 s on the iPhone and
+  5.5 s on the Simulator with a cached build (`xcodebuild test-without-building`). How that time
+  splits inside xcodebuild was not measured.
+- **Simulator `scroll`.** It did not improve against the benchmark baseline (733.4 → 751.1 ms).
+  Traced runs in the same session before the change measured 948–990 ms.
+
+### Not measured in this re-run
+
+- `mobile-mcp` and `Appium` (not re-run).
+- Landscape apps. The synthesized path runs only when the app reports portrait. Other
+  orientations use the public API, and that fallback was not exercised.
+- A synthesized event that the daemon rejects (the `failed` path in `09d6570`). It never
+  happened in these runs and was not forced.
+- Type with `clear` into a field that has text but no keyboard focus. The composer draft was empty
+  after a relaunch, so this case was not reproduced.
