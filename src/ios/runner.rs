@@ -58,6 +58,7 @@ impl Runner {
         request: &Value,
         timeout_ms: u64,
     ) -> Result<Value, String> {
+        let started = Instant::now();
         let slot = self
             .0
             .lock()
@@ -84,10 +85,20 @@ impl Runner {
         let Some(run) = slot.as_mut() else {
             return Err("XCUITest runner unavailable".into());
         };
-        match run.exchange(request, timeout_ms).await {
-            Ok(value) => match value["error"].as_str() {
+        let ready = started.elapsed();
+        let result = run.exchange(request, timeout_ms).await;
+        if request["trace"] == true {
+            trace(request, ready, started.elapsed(), &result);
+        }
+        match result {
+            Ok(mut value) => match value["error"].as_str() {
                 Some(error) => Err(error.into()),
-                None => Ok(value),
+                None => {
+                    if let Some(map) = value.as_object_mut() {
+                        map.remove("trace");
+                    }
+                    Ok(value)
+                }
             },
             Err(error) => {
                 if let Some(mut failed) = slot.take() {
@@ -212,6 +223,20 @@ impl Session {
             let _ = self.child.kill().await;
         }
     }
+}
+
+/// One stderr line per traced request: session wait, host round trip and the runner's phase marks.
+fn trace(request: &Value, ready: Duration, total: Duration, result: &Result<Value, String>) {
+    let marks = result
+        .as_ref()
+        .map(|value| value["trace"].to_string())
+        .unwrap_or_else(|error| format!("error: {error}"));
+    eprintln!(
+        "ios-trace op={} session_ms={:.1} host_ms={:.1} runner={marks}",
+        request["op"].as_str().unwrap_or(""),
+        ready.as_secs_f64() * 1e3,
+        total.as_secs_f64() * 1e3,
+    );
 }
 
 /// Connect once the runner listens: loopback for a Simulator, else the tunnel address.

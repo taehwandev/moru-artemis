@@ -69,6 +69,10 @@ impl Ios {
     ) -> Result<Value, String> {
         request["bundle"] = json!(bundle_id(bundle)?);
         request["timeoutMs"] = json!(wait_ms);
+        // ARTEMIS_IOS_TRACE=1 logs per-phase runner timings to stderr.
+        if std::env::var_os("ARTEMIS_IOS_TRACE").is_some() {
+            request["trace"] = json!(true);
+        }
         self.0.execute(target, &request, wait_ms).await
     }
 

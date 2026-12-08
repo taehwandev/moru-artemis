@@ -52,12 +52,14 @@ final class ArtemisRunner: XCTestCase {
               let bundle = request["bundle"] as? String
         else { return ["error": "Malformed runner request"] }
         issue = nil
+        Trace.begin(request["trace"] as? Bool == true)
         let app = XCUIApplication(bundleIdentifier: bundle)
         let op = request["op"] as? String ?? ""
         // Target the requested app even when it is in the background.
         if op != "press", app.state != .runningForeground {
             app.activate()
         }
+        Trace.mark("activate")
         let recentlyActed = (ProcessInfo.processInfo.systemUptime - lastActionUptime) < 0.8
         var response = Operations(app: app, request: request, recentlyActed: recentlyActed).run()
         if ["tap", "type", "scroll", "press"].contains(op), response["error"] == nil {
@@ -66,6 +68,8 @@ final class ArtemisRunner: XCTestCase {
         if let issue, response["error"] == nil {
             response = ["error": issue]
         }
+        Trace.mark("done")
+        if Trace.enabled { response["trace"] = Trace.marks }
         return response
     }
 }
@@ -98,6 +102,7 @@ private struct Operations {
         else {
             return ["error": "Could not snapshot the app"]
         }
+        Trace.mark("tree")
         let window = root.frame
         let full = request["full"] as? Bool ?? false
         let shown = all.filter { node in
@@ -180,7 +185,9 @@ private struct Operations {
         }
         guard let locator = request["locator"] as? [String: Any] else { return .failure(.invalid("Missing target")) }
         let deadline = Date(timeIntervalSinceNow: timeout)
-        switch Elements.resolve(app, locator, wait: timeout) {
+        let resolved = Elements.resolve(app, locator, wait: timeout)
+        Trace.mark("resolve")
+        switch resolved {
         case .success(let element):
             var lastFrame = element.frame
             while Date() < deadline {
@@ -196,6 +203,7 @@ private struct Operations {
                 }
             }
             guard element.isHittable else { return .failure(.invalid("The matched element is not hittable")) }
+            Trace.mark("hittable")
             return .success(element.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)))
         case .failure(let error):
             return .failure(error)
@@ -206,6 +214,7 @@ private struct Operations {
         switch target() {
         case .success(let point):
             point.tap()
+            Trace.mark("tap")
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
             return ["tapped": true]
         case .failure(let error):
@@ -224,6 +233,7 @@ private struct Operations {
             case .success(let point): point.tap()
             case .failure(let error): return ["error": error.message]
             }
+            Trace.mark("tap")
         }
         let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
         if !focused.waitForExistence(timeout: hasTarget ? 0.6 : 2.0) {
@@ -234,6 +244,7 @@ private struct Operations {
                 return ["error": "No element has keyboard focus"]
             }
         }
+        Trace.mark("focus")
         if clear {
             // Deletes run backwards from the caret; retry from the trailing edge if text remains.
             for _ in 0..<3 {
@@ -241,12 +252,15 @@ private struct Operations {
                       current != focused.placeholderValue else { break }
                 focused.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
                 focused.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+                Trace.mark("clear-pass")
             }
+            Trace.mark("clear")
         }
         let payload = text + (submit ? "\n" : "")
         if !payload.isEmpty {
             focused.typeText(payload)
         }
+        Trace.mark("typeText")
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.06))
         return ["typed": true, "value": focused.value as? String ?? ""]
     }
@@ -285,6 +299,25 @@ private struct Operations {
         default: return ["error": "iOS supports the home and enter keys"]
         }
         return ["pressed": true]
+    }
+}
+
+/// Per-request phase timestamps (ms since the request was parsed), returned when `trace` is set.
+@MainActor
+private enum Trace {
+    static var enabled = false
+    static var marks: [[Any]] = []
+    private static var start: TimeInterval = 0
+
+    static func begin(_ on: Bool) {
+        enabled = on
+        marks = []
+        start = ProcessInfo.processInfo.systemUptime
+    }
+
+    static func mark(_ name: String) {
+        guard enabled else { return }
+        marks.append([name, ((ProcessInfo.processInfo.systemUptime - start) * 10_000).rounded() / 10])
     }
 }
 

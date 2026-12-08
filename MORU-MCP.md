@@ -167,6 +167,11 @@ in apps with continuous animation; `snapshot` settles right after an action
 when the screen is already idle. Set `ARTEMIS_IOS_QUIESCENCE=wait` to restore
 XCUITest's wait.
 
+Set `ARTEMIS_IOS_TRACE=1` to log one `ios-trace` line per runner request to
+stderr: the host round trip (`host_ms`) and the runner's phase timestamps
+(`resolve`, `hittable`, `tap`, `focus`, `clear`, `typeText`, `tree`, `done`, in
+ms since the runner parsed the request).
+
 Screenshots and launches use `simctl` or `devicectl`. Use app-authored
 accessibility identifiers where possible, for example SwiftUI
 `.accessibilityIdentifier("continue")`; system controls may also expose one,

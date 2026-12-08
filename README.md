@@ -28,7 +28,7 @@ Configure your MCP host to run the compiled binary over `stdio`:
 
 - **command:** `/abs/path/to/moru-artemis/target/release/moru-artemis`
 - **args:** `[]`
-- **optional env:** `ADB_HOST`, `ADB_PORT`, `ADB_PATH`; `ARTEMIS_TOOLSETS=flow` for flow tools; `ARTEMIS_IOS_DEVELOPMENT_TEAM`, `ARTEMIS_IOS_IDLE_SECS`, `ARTEMIS_IOS_RUNNER_CACHE`, `ARTEMIS_IOS_QUIESCENCE` for iOS
+- **optional env:** `ADB_HOST`, `ADB_PORT`, `ADB_PATH`; `ARTEMIS_TOOLSETS=flow` for flow tools; `ARTEMIS_IOS_DEVELOPMENT_TEAM`, `ARTEMIS_IOS_IDLE_SECS`, `ARTEMIS_IOS_RUNNER_CACHE`, `ARTEMIS_IOS_QUIESCENCE`, `ARTEMIS_IOS_TRACE` for iOS
 
 See [MORU-MCP.md](MORU-MCP.md) for the full tool reference and host contract.
 
