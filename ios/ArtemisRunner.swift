@@ -272,6 +272,8 @@ private struct Operations {
             // A located text input reports its own focus in one query; otherwise search the tree.
             if let input, Elements.waitForFocus(input, timeout: 0.6) {
                 focused = input
+            } else if !hasTarget, let found = Elements.focusedInput(app) {
+                focused = found
             } else {
                 let any = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
                 if !any.waitForExistence(timeout: hasTarget ? 0.6 : 2.0) {
@@ -288,7 +290,9 @@ private struct Operations {
                 deletes = current.count
                 if !hasTarget {
                     // The caret may be anywhere in an already focused field.
-                    focused.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+                    let frame = focused.frame
+                    Point(screen: CGPoint(x: frame.minX + frame.width * 0.92, y: frame.midY), element: focused, dx: 0.92)
+                        .tap(app)
                 }
             }
         }
@@ -599,6 +603,27 @@ private enum Elements {
         guard let object = snapshot as? NSObject, object.responds(to: NSSelectorFromString("hasKeyboardFocus"))
         else { return false }
         return object.value(forKey: "hasKeyboardFocus") as? Bool == true
+    }
+
+    /// The element with keyboard focus, found in one app snapshot (~0.1-0.2 s) instead of
+    /// a hasKeyboardFocus predicate query over every descendant (~1-2 s on an iPhone).
+    static func focusedInput(_ app: XCUIApplication) -> XCUIElement? {
+        guard let root = try? app.snapshot() else { return nil }
+        var counts: [XCUIElement.ElementType: Int] = [:]
+        var match: (type: XCUIElement.ElementType, index: Int)?
+        func walk(_ node: XCUIElementSnapshot) {
+            guard match == nil else { return }
+            let index = counts[node.elementType, default: 0]
+            counts[node.elementType] = index + 1
+            if textInputs.contains(node.elementType), hasKeyboardFocus(node) {
+                match = (node.elementType, index)
+                return
+            }
+            node.children.forEach(walk)
+        }
+        walk(root)
+        guard let match else { return nil }
+        return app.descendants(matching: match.type).element(boundBy: match.index)
     }
 
     /// Polls the element's keyboard focus (one query each) until it is set.
