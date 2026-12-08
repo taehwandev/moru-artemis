@@ -299,3 +299,22 @@ fn free_loopback_port() -> Result<u16, String> {
         .map(|address| address.port())
         .map_err(|e| format!("No free loopback port: {e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_device_without_a_session_is_not_warm() {
+        let runner = Runner::default();
+        let target = Target::Simulator("EB2DB54E-1334-4BFE-9FF7-BC4F96BE99A8".into());
+        assert!(!runner.is_warm(&target).await);
+        // A slot left empty after a failed start is not warm either.
+        runner
+            .0
+            .lock()
+            .await
+            .insert(target.udid().to_string(), Slot::default());
+        assert!(!runner.is_warm(&target).await);
+    }
+}
