@@ -109,6 +109,18 @@ impl Runner {
         }
     }
 
+    /// Whether `target` has a live session that `execute` would reuse.
+    pub(super) async fn is_warm(&self, target: &Target) -> bool {
+        let Some(slot) = self.0.lock().await.get(target.udid()).cloned() else {
+            return false;
+        };
+        let mut slot = slot.lock().await;
+        let reuse = Duration::from_secs(idle_secs() - 5);
+        slot.as_mut().is_some_and(|run| {
+            run.last_used.elapsed() < reuse && matches!(run.child.try_wait(), Ok(None))
+        })
+    }
+
     pub(crate) async fn shutdown(&self) {
         let slots: Vec<_> = self.0.lock().await.drain().map(|(_, s)| s).collect();
         for slot in slots {

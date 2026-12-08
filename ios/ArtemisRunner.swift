@@ -91,6 +91,7 @@ private struct Operations {
         case "type": return type()
         case "scroll": return scroll()
         case "press": return press()
+        case "activate": return activate()
         default: return ["error": "Unknown runner operation"]
         }
     }
@@ -340,6 +341,13 @@ private struct Operations {
 
     /// Finger travel time of a synthesized drag, after a 0.05 s press.
     private static let dragSeconds: TimeInterval = 0.3
+
+    /// Brings the app to the foreground, launching it if needed. `app.state` can still
+    /// say foreground after the Home button, so activate is always called here.
+    private func activate() -> [String: Any] {
+        app.activate()
+        return ["activated": true]
+    }
 
     private func press() -> [String: Any] {
         switch request["key"] as? String {

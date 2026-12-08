@@ -172,7 +172,9 @@ stderr: the host round trip (`host_ms`) and the runner's phase timestamps
 (`resolve`, `hittable`, `tap`, `focus`, `clear`, `typeText`, `tree`, `done`, in
 ms since the runner parsed the request).
 
-Screenshots and launches use `simctl` or `devicectl`. Use app-authored
+Screenshots use `simctl` or `devicectl`. `launch_app` uses them too, unless the
+device already has a live runner session; then the runner activates (or
+launches) the app in one request. Use app-authored
 accessibility identifiers where possible, for example SwiftUI
 `.accessibilityIdentifier("continue")`; system controls may also expose one,
 such as an SF Symbol name.

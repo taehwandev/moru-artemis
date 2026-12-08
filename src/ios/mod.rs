@@ -40,6 +40,11 @@ impl Ios {
 
     pub(crate) async fn launch(&self, target: &Target, bundle: &str) -> Result<(), String> {
         let bundle = bundle_id(bundle)?;
+        // A warm runner activates (or launches) the app in one request (~10-40 ms)
+        // instead of a simctl/devicectl process (~0.2 s). A cold one is not started for this.
+        if self.0.is_warm(target).await {
+            return self.run(target, bundle, json!({"op": "activate"}), 0).await.map(drop);
+        }
         match target {
             Target::Simulator(udid) => {
                 require_booted(udid).await?;
