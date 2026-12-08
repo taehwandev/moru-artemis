@@ -183,13 +183,15 @@ private struct Operations {
     }
 
     /// `dx` is the normalized horizontal offset inside a located element (0.5 = center).
-    private func target(dx: CGFloat = 0.5) -> Result<Point, LocateError> {
+    /// `located` reuses a lookup the caller already made.
+    private func target(dx: CGFloat = 0.5, located: Result<XCUIElement, LocateError>? = nil)
+        -> Result<Point, LocateError> {
         if let x = request["x"] as? Double, let y = request["y"] as? Double {
             return .success(Point(screen: CGPoint(x: x, y: y), element: nil, dx: dx))
         }
         guard let locator = request["locator"] as? [String: Any] else { return .failure(.invalid("Missing target")) }
         let deadline = Date(timeIntervalSinceNow: timeout)
-        let resolved = Elements.resolve(app, locator, wait: timeout)
+        let resolved = located ?? Elements.resolve(app, locator, wait: timeout)
         Trace.mark("resolve")
         switch resolved {
         case .success(let element):
@@ -235,44 +237,63 @@ private struct Operations {
         let clear = request["clear"] as? Bool == true
         let submit = request["submit"] as? Bool == true
         let hasTarget = request["locator"] != nil || request["x"] != nil
-        var input: XCUIElement?
-        if hasTarget {
-            // Tap near the trailing edge so the caret lands after existing text, ready for deletes.
-            switch target(dx: 0.92) {
-            case .success(let point):
-                point.tap(app)
-                if let element = point.element, Elements.isTextInput(element) { input = element }
-            case .failure(let error): return ["error": error.message]
+        let delete = XCUIKeyboardKey.delete.rawValue
+        var deletes = 0
+        var located: Result<XCUIElement, LocateError>?
+        var ready: XCUIElement?
+        if clear, let locator = request["locator"] as? [String: Any] {
+            let found = Elements.resolve(app, locator, wait: timeout)
+            located = found
+            if case .success(let element) = found, let node = try? element.snapshot(),
+               Elements.isPlainTextInput(node.elementType), Elements.hasKeyboardFocus(node) {
+                // Already focused (for example tapped just before): skip the tap and empty the
+                // field with the keyboard's Clear key, which works wherever the caret is, as
+                // WebDriverAgent does. If it fails, the check after typing clears and retypes.
+                if Elements.text(node) != nil { _ = Synth.clearField() }
+                ready = element
+                Trace.mark("clear")
             }
-            Trace.mark("tap")
         }
-        // A located text input reports its own focus in one query; otherwise search the tree.
         let focused: XCUIElement
-        if let input, Elements.waitForFocus(input, timeout: 0.6) {
-            focused = input
+        if let ready {
+            focused = ready
         } else {
-            let any = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
-            if !any.waitForExistence(timeout: hasTarget ? 0.6 : 2.0) {
-                if hasTarget, case .success(let point) = target(dx: 0.5) {
+            var input: XCUIElement?
+            if hasTarget {
+                // Tap near the trailing edge so the caret lands after existing text, ready for deletes.
+                switch target(dx: 0.92, located: located) {
+                case .success(let point):
                     point.tap(app)
+                    if let element = point.element, Elements.isTextInput(element) { input = element }
+                case .failure(let error): return ["error": error.message]
                 }
-                guard any.waitForExistence(timeout: 1.5) else {
-                    return ["error": "No element has keyboard focus"]
+                Trace.mark("tap")
+            }
+            // A located text input reports its own focus in one query; otherwise search the tree.
+            if let input, Elements.waitForFocus(input, timeout: 0.6) {
+                focused = input
+            } else {
+                let any = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
+                if !any.waitForExistence(timeout: hasTarget ? 0.6 : 2.0) {
+                    if hasTarget, case .success(let point) = target(dx: 0.5) {
+                        point.tap(app)
+                    }
+                    guard any.waitForExistence(timeout: 1.5) else {
+                        return ["error": "No element has keyboard focus"]
+                    }
+                }
+                focused = any
+            }
+            if clear, let current = Elements.text(focused) {
+                deletes = current.count
+                if !hasTarget {
+                    // The caret may be anywhere in an already focused field.
+                    focused.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
                 }
             }
-            focused = any
         }
         Trace.mark("focus")
         let payload = text + (submit ? "\n" : "")
-        let delete = XCUIKeyboardKey.delete.rawValue
-        var deletes = 0
-        if clear, let current = Elements.text(focused) {
-            deletes = current.count
-            if !hasTarget {
-                // The caret may be anywhere in an already focused field.
-                focused.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-            }
-        }
         // Deletes and text go out as one keystroke stream; a clear is then checked.
         let keys = String(repeating: delete, count: deletes) + payload
         if !keys.isEmpty, !Synth.type(keys) {
@@ -281,7 +302,7 @@ private struct Operations {
         Trace.mark("typeText")
         // An empty field reports its placeholder, which counts as "".
         var value = Elements.text(focused) ?? ""
-        if clear, !submit, value != text, Elements.isPlainTextInput(focused) {
+        if clear, !submit, value != text, Elements.isPlainTextInput(focused.elementType) {
             // The caret was not at the end (or keys were dropped): clear from the trailing edge and retype.
             let deadline = Date(timeIntervalSinceNow: 0.3)
             while value != text, Date() < deadline {
@@ -431,6 +452,22 @@ private enum Synth {
         return send(path)
     }
 
+    /// Presses the keyboard's Clear key (HID page 0x07, usage 0x9C), which empties the
+    /// focused field wherever the caret is.
+    static func clearField() -> Bool {
+        let factory = NSSelectorFromString("deviceEventWithPage:usage:duration:")
+        let perform = NSSelectorFromString("performDeviceEvent:error:")
+        let device = XCUIDevice.shared as NSObject
+        guard let cls = NSClassFromString("XCDeviceEvent"), (cls as AnyObject).responds(to: factory),
+              device.responds(to: perform) else { return false }
+        typealias Make = @convention(c) (AnyObject, Selector, UInt32, UInt32, Double) -> NSObject?
+        typealias Perform = @convention(c) (NSObject, Selector, NSObject, UnsafeMutablePointer<NSError?>?) -> Bool
+        let make = unsafeBitCast((cls as AnyObject).method(for: factory), to: Make.self)
+        guard let event = make(cls, factory, 0x07, 0x9C, 0.01) else { return false }
+        var error: NSError?
+        return unsafeBitCast(device.method(for: perform), to: Perform.self)(device, perform, event, &error)
+    }
+
     /// Types into whatever has keyboard focus. Delete keys (`\u{8}`) are keystrokes too.
     static func type(_ text: String) -> Bool {
         guard let path = make("initForTextInput", Init.self, { $0($1, $2) }),
@@ -543,16 +580,25 @@ private enum Elements {
     static func isTextInput(_ element: XCUIElement) -> Bool { textInputs.contains(element.elementType) }
 
     /// A field whose value is its text (a secure field reports dots).
-    static func isPlainTextInput(_ element: XCUIElement) -> Bool {
-        let type = element.elementType
-        return textInputs.contains(type) && type != .secureTextField
+    static func isPlainTextInput(_ type: XCUIElement.ElementType) -> Bool {
+        textInputs.contains(type) && type != .secureTextField
     }
 
     /// The field's text, or nil when it is empty or showing its placeholder.
     static func text(_ element: XCUIElement) -> String? {
-        guard let snapshot = try? element.snapshot(), let value = snapshot.value as? String,
-              !value.isEmpty, value != snapshot.placeholderValue else { return nil }
+        (try? element.snapshot()).flatMap(text)
+    }
+
+    static func text(_ snapshot: XCUIElementSnapshot) -> String? {
+        guard let value = snapshot.value as? String, !value.isEmpty,
+              value != snapshot.placeholderValue else { return nil }
         return value
+    }
+
+    static func hasKeyboardFocus(_ snapshot: XCUIElementSnapshot) -> Bool {
+        guard let object = snapshot as? NSObject, object.responds(to: NSSelectorFromString("hasKeyboardFocus"))
+        else { return false }
+        return object.value(forKey: "hasKeyboardFocus") as? Bool == true
     }
 
     /// Polls the element's keyboard focus (one query each) until it is set.
