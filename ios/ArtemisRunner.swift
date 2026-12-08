@@ -302,15 +302,11 @@ private struct Operations {
     private func scroll() -> [String: Any] {
         if let from = request["from"] as? [Double], let to = request["to"] as? [Double],
            from.count == 2, to.count == 2 {
-            Elements.point(app, from[0], from[1]).press(forDuration: 0.05, thenDragTo: Elements.point(app, to[0], to[1]))
-            return ["scrolled": true]
-        }
-        var element: XCUIElement = Elements.largestScrollable(app) ?? app
-        if let locator = request["locator"] as? [String: Any] {
-            switch Elements.resolve(app, locator, wait: timeout) {
-            case .success(let match): element = match
-            case .failure(let error): return ["error": error.message]
+            let (start, end) = (CGPoint(x: from[0], y: from[1]), CGPoint(x: to[0], y: to[1]))
+            if !Synth.drag(app, from: start, to: end, duration: Self.dragSeconds) {
+                Elements.point(app, start.x, start.y).press(forDuration: 0.05, thenDragTo: Elements.point(app, end.x, end.y))
             }
+            return ["scrolled": true]
         }
         // `direction` is where the content moves into view: "down" drags the finger up.
         let (start, end): (CGVector, CGVector)
@@ -321,10 +317,29 @@ private struct Operations {
         case "left": (start, end) = (CGVector(dx: 0.2, dy: 0.5), CGVector(dx: 0.8, dy: 0.5))
         default: return ["error": "direction must be up, down, left or right"]
         }
-        element.coordinate(withNormalizedOffset: start)
-            .press(forDuration: 0.05, thenDragTo: element.coordinate(withNormalizedOffset: end))
+        var element: XCUIElement = app
+        var area: CGRect?
+        if let locator = request["locator"] as? [String: Any] {
+            switch Elements.resolve(app, locator, wait: timeout) {
+            case .success(let match): element = match
+            case .failure(let error): return ["error": error.message]
+            }
+        } else if let (match, visible) = Elements.largestScrollable(app) {
+            (element, area) = (match, visible)
+        }
+        let rect = area ?? element.frame
+        Trace.mark("locate")
+        func at(_ v: CGVector) -> CGPoint { CGPoint(x: rect.minX + rect.width * v.dx, y: rect.minY + rect.height * v.dy) }
+        if !Synth.drag(app, from: at(start), to: at(end), duration: Self.dragSeconds) {
+            element.coordinate(withNormalizedOffset: start)
+                .press(forDuration: 0.05, thenDragTo: element.coordinate(withNormalizedOffset: end))
+        }
+        Trace.mark("drag")
         return ["scrolled": true]
     }
+
+    /// Finger travel time of a synthesized drag, after a 0.05 s press.
+    private static let dragSeconds: TimeInterval = 0.3
 
     private func press() -> [String: Any] {
         switch request["key"] as? String {
@@ -577,10 +592,11 @@ private enum Elements {
         return (root, nodes)
     }
 
-    /// The largest on-screen scroll container, so a drag does not start on a card or button.
-    static func largestScrollable(_ app: XCUIApplication) -> XCUIElement? {
+    /// The largest on-screen scroll container and its on-screen part, so a drag
+    /// does not start on a card or button or off screen.
+    static func largestScrollable(_ app: XCUIApplication) -> (XCUIElement, CGRect)? {
         guard let root = try? app.snapshot() else { return nil }
-        var best: (area: CGFloat, type: XCUIElement.ElementType, index: Int)?
+        var best: (area: CGFloat, type: XCUIElement.ElementType, index: Int, visible: CGRect)?
         var counts: [XCUIElement.ElementType: Int] = [:]
         func walk(_ node: XCUIElementSnapshot) {
             if [.scrollView, .table, .collectionView, .webView].contains(node.elementType) {
@@ -588,13 +604,13 @@ private enum Elements {
                 counts[node.elementType] = idx + 1
                 let visible = node.frame.intersection(root.frame)
                 let area = visible.isNull ? 0 : visible.width * visible.height
-                if area > (best?.area ?? 0) { best = (area, node.elementType, idx) }
+                if area > (best?.area ?? 0) { best = (area, node.elementType, idx, visible) }
             }
             node.children.forEach(walk)
         }
         walk(root)
         guard let best else { return nil }
-        return app.descendants(matching: best.type).element(boundBy: best.index)
+        return (app.descendants(matching: best.type).element(boundBy: best.index), best.visible)
     }
 
     static func type(named name: String) -> XCUIElement.ElementType? {
