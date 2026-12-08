@@ -164,6 +164,7 @@ private struct Operations {
         let deadline = Date(timeIntervalSinceNow: timeout)
         while true {
             let found = Elements.resolve(app, locator)
+            Trace.mark("resolve")
             let element = try? found.get()
             let done = state == "absent" ? element == nil : element != nil
             if done || Date() >= deadline {
@@ -173,7 +174,9 @@ private struct Operations {
                     }
                     return ["found": false]
                 }
-                return ["found": true, "element": Elements.describe(element)]
+                let described = Elements.describe(element)
+                Trace.mark("describe")
+                return ["found": true, "element": described]
             }
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
         }
@@ -633,14 +636,20 @@ private enum Elements {
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
     }
 
+    /// One element snapshot for its attributes plus one hittability query; reading
+    /// each XCUIElement property instead costs one accessibility query apiece.
     static func describe(_ element: XCUIElement) -> [String: Any] {
+        guard let node = try? element.snapshot() else {
+            return ["type": name(element.elementType), "frame": frame(element.frame),
+                    "enabled": element.isEnabled, "hittable": element.isHittable]
+        }
         var out: [String: Any] = [
-            "type": name(element.elementType), "frame": frame(element.frame),
-            "enabled": element.isEnabled, "hittable": element.isHittable,
+            "type": name(node.elementType), "frame": frame(node.frame),
+            "enabled": node.isEnabled, "hittable": element.isHittable,
         ]
-        if !element.identifier.isEmpty { out["id"] = element.identifier }
-        if !element.label.isEmpty { out["label"] = element.label }
-        if let value = element.value as? String, !value.isEmpty { out["value"] = value }
+        if !node.identifier.isEmpty { out["id"] = node.identifier }
+        if !node.label.isEmpty { out["label"] = node.label }
+        if let value = node.value as? String, !value.isEmpty { out["value"] = value }
         return out
     }
 

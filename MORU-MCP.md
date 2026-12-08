@@ -169,8 +169,8 @@ XCUITest's wait.
 
 Set `ARTEMIS_IOS_TRACE=1` to log one `ios-trace` line per runner request to
 stderr: the host round trip (`host_ms`) and the runner's phase timestamps
-(`resolve`, `hittable`, `tap`, `focus`, `clear`, `typeText`, `tree`, `done`, in
-ms since the runner parsed the request).
+(`resolve`, `hittable`, `tap`, `focus`, `typeText`, `describe`, `locate`,
+`drag`, `tree`, `done`, in ms since the runner parsed the request).
 
 Screenshots use `simctl` or `devicectl`. `launch_app` uses them too, unless the
 device already has a live runner session; then the runner activates (or
