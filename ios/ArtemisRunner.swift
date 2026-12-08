@@ -179,9 +179,9 @@ private struct Operations {
     }
 
     /// `dx` is the normalized horizontal offset inside a located element (0.5 = center).
-    private func target(dx: CGFloat = 0.5) -> Result<XCUICoordinate, LocateError> {
+    private func target(dx: CGFloat = 0.5) -> Result<Point, LocateError> {
         if let x = request["x"] as? Double, let y = request["y"] as? Double {
-            return .success(Elements.point(app, x, y))
+            return .success(Point(screen: CGPoint(x: x, y: y), element: nil, dx: dx))
         }
         guard let locator = request["locator"] as? [String: Any] else { return .failure(.invalid("Missing target")) }
         let deadline = Date(timeIntervalSinceNow: timeout)
@@ -189,22 +189,27 @@ private struct Operations {
         Trace.mark("resolve")
         switch resolved {
         case .success(let element):
-            var lastFrame = element.frame
-            while Date() < deadline {
-                if element.isHittable {
+            // Each isHittable/frame read is one accessibility query, so the last
+            // result is kept instead of being read again after the loop.
+            var frame = element.frame
+            var hittable = false
+            repeat {
+                hittable = element.isHittable
+                if hittable {
                     if !recentlyActed { break }
                     RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.06))
-                    let nextFrame = element.frame
-                    if nextFrame == lastFrame && !nextFrame.isEmpty { break }
-                    lastFrame = nextFrame
+                    let next = element.frame
+                    if next == frame && !next.isEmpty { break }
+                    frame = next
                 } else {
                     RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
-                    lastFrame = element.frame
+                    frame = element.frame
                 }
-            }
-            guard element.isHittable else { return .failure(.invalid("The matched element is not hittable")) }
+            } while Date() < deadline
+            guard hittable else { return .failure(.invalid("The matched element is not hittable")) }
             Trace.mark("hittable")
-            return .success(element.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)))
+            let screen = CGPoint(x: frame.minX + frame.width * dx, y: frame.midY)
+            return .success(Point(screen: screen, element: element, dx: dx))
         case .failure(let error):
             return .failure(error)
         }
@@ -213,9 +218,8 @@ private struct Operations {
     private func tap() -> [String: Any] {
         switch target() {
         case .success(let point):
-            point.tap()
+            point.tap(app)
             Trace.mark("tap")
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
             return ["tapped": true]
         case .failure(let error):
             return ["error": error.message]
@@ -230,7 +234,7 @@ private struct Operations {
         if hasTarget {
             // Tap center when clearing, else near the trailing edge so the caret lands after existing text.
             switch target(dx: clear ? 0.5 : 0.92) {
-            case .success(let point): point.tap()
+            case .success(let point): point.tap(app)
             case .failure(let error): return ["error": error.message]
             }
             Trace.mark("tap")
@@ -238,7 +242,7 @@ private struct Operations {
         let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
         if !focused.waitForExistence(timeout: hasTarget ? 0.6 : 2.0) {
             if hasTarget, case .success(let point) = target(dx: 0.5) {
-                point.tap()
+                point.tap(app)
             }
             guard focused.waitForExistence(timeout: 1.5) else {
                 return ["error": "No element has keyboard focus"]
@@ -318,6 +322,126 @@ private enum Trace {
     static func mark(_ name: String) {
         guard enabled else { return }
         marks.append([name, ((ProcessInfo.processInfo.systemUptime - start) * 10_000).rounded() / 10])
+    }
+}
+
+/// A resolved tap location: a screen point, plus the element for the public-API fallback.
+@MainActor
+private struct Point {
+    let screen: CGPoint
+    let element: XCUIElement?
+    let dx: CGFloat
+
+    func tap(_ app: XCUIApplication) {
+        if Synth.tap(app, screen) { return }
+        if let element {
+            element.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)).tap()
+        } else {
+            Elements.point(app, screen.x, screen.y).tap()
+        }
+    }
+}
+
+/// Gestures and keystrokes sent as one synthesized event through the XCTest
+/// daemon, as WebDriverAgent and devicekit-ios do. The public XCUICoordinate
+/// API re-resolves its element and costs 0.4-0.8 s per tap; this path costs one
+/// daemon round trip (~0.28 s measured on both a Simulator and an iPhone).
+/// These are private XCTest selectors, so every call checks them and returns
+/// false (and the caller uses the public API) when one is missing or the app is
+/// not in portrait, where element frames and event points share one space.
+@MainActor
+private enum Synth {
+    /// Characters per second; WebDriverAgent defaults to 60, devicekit-ios to 30.
+    static let typingSpeed: UInt64 = 240
+
+    static func tap(_ app: XCUIApplication, _ point: CGPoint) -> Bool {
+        guard portrait(app), let path = touch(at: point),
+              let (lift, sel) = method(path, "liftUpAtOffset:", Lift.self) else { return false }
+        lift(path, sel, 0.05)
+        return send(path)
+    }
+
+    static func drag(_ app: XCUIApplication, from: CGPoint, to: CGPoint, duration: TimeInterval) -> Bool {
+        guard portrait(app), let path = touch(at: from),
+              let (move, moveSel) = method(path, "moveToPoint:atOffset:", Move.self),
+              let (lift, liftSel) = method(path, "liftUpAtOffset:", Lift.self) else { return false }
+        let steps = 12
+        for step in 1...steps {
+            let t = CGFloat(step) / CGFloat(steps)
+            let point = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+            move(path, moveSel, point, 0.05 + duration * Double(t))
+        }
+        lift(path, liftSel, 0.05 + duration)
+        return send(path)
+    }
+
+    /// Types into whatever has keyboard focus. Delete keys (`\u{8}`) are keystrokes too.
+    static func type(_ text: String) -> Bool {
+        guard let path = make("initForTextInput", Init.self, { $0($1, $2) }),
+              let (typeText, sel) = method(path, "typeText:atOffset:typingSpeed:shouldRedact:", TypeText.self)
+        else { return false }
+        typeText(path, sel, text as NSString, 0, typingSpeed, false)
+        return send(path)
+    }
+
+    private typealias Init = @convention(c) (NSObject, Selector) -> NSObject
+    private typealias TouchInit = @convention(c) (NSObject, Selector, CGPoint, TimeInterval) -> NSObject
+    private typealias RecordInit = @convention(c) (NSObject, Selector, NSString, Int) -> NSObject
+    private typealias Lift = @convention(c) (NSObject, Selector, TimeInterval) -> Void
+    private typealias Move = @convention(c) (NSObject, Selector, CGPoint, TimeInterval) -> Void
+    private typealias Add = @convention(c) (NSObject, Selector, NSObject) -> Void
+    private typealias TypeText = @convention(c) (NSObject, Selector, NSString, TimeInterval, UInt64, Bool) -> Void
+    private typealias Synthesize = @convention(c) (NSObject, Selector, NSObject, @escaping (Error?) -> Void) -> Void
+
+    private static func portrait(_ app: XCUIApplication) -> Bool {
+        let key = NSSelectorFromString("interfaceOrientation")
+        return app.responds(to: key) && app.value(forKey: "interfaceOrientation") as? Int == 1
+    }
+
+    private static func method<T>(_ target: NSObject, _ name: String, _: T.Type) -> (T, Selector)? {
+        let selector = NSSelectorFromString(name)
+        guard target.responds(to: selector) else { return nil }
+        return (unsafeBitCast(target.method(for: selector), to: T.self), selector)
+    }
+
+    /// `alloc` plus one `init…` selector on a private class named by `name`'s owner.
+    private static func make<T>(_ initName: String, _: T.Type, _ call: (T, NSObject, Selector) -> NSObject,
+                                className: String = "XCPointerEventPath") -> NSObject? {
+        guard let cls = NSClassFromString(className) as? NSObject.Type,
+              let raw = cls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject,
+              let (initializer, sel) = method(raw, initName, T.self) else { return nil }
+        return call(initializer, raw, sel)
+    }
+
+    private static func touch(at point: CGPoint) -> NSObject? {
+        make("initForTouchAtPoint:offset:", TouchInit.self, { $0($1, $2, point, 0) })
+    }
+
+    /// Sends one path and waits for the daemon to finish playing it back.
+    private static func send(_ path: NSObject) -> Bool {
+        guard let record = make("initWithName:interfaceOrientation:", RecordInit.self,
+                                { $0($1, $2, "artemis" as NSString, 1) }, className: "XCSynthesizedEventRecord"),
+              let (add, addSel) = method(record, "addPointerEventPath:", Add.self),
+              let session = (NSClassFromString("XCTRunnerDaemonSession") as? NSObject.Type)?
+                .perform(NSSelectorFromString("sharedSession"))?.takeUnretainedValue() as? NSObject,
+              session.responds(to: NSSelectorFromString("daemonProxy")),
+              let proxy = session.perform(NSSelectorFromString("daemonProxy"))?.takeUnretainedValue() as? NSObject,
+              let (synthesize, sel) = method(proxy, "_XCT_synthesizeEvent:completion:", Synthesize.self)
+        else { return false }
+        add(record, addSel, path)
+        var finished = false
+        var failed = false
+        synthesize(proxy, sel, record) { error in
+            DispatchQueue.main.async {
+                failed = error != nil
+                finished = true
+            }
+        }
+        let deadline = Date(timeIntervalSinceNow: 30)
+        while !finished && Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.002))
+        }
+        return finished && !failed
     }
 }
 
