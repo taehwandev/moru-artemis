@@ -78,7 +78,7 @@ pub(super) async fn run(
                 Some("absent") => true,
                 _ => return Err("state must be present or absent".into()),
             };
-            let found = query(ctx, locator(aim)?, absent, wait_ms(args, 5000)?).await?;
+            let found = query(ctx, locator(aim)?, absent, wait_ms(args, 5000)?, true).await?;
             let ok = found.is_none() == absent;
             let mut out = json!({"matched": ok});
             if let Some(element) = found {
@@ -319,17 +319,20 @@ async fn scroll(
     Ok(json!({"scrolled": direction.unwrap_or("drag")}))
 }
 
+/// `hittable` asks the iOS runner to include hittability (one more query per match).
 async fn query(
     ctx: &Ctx<'_>,
     locator: &Locator,
     absent: bool,
     wait: u64,
+    hittable: bool,
 ) -> Result<Option<Value>, String> {
     match ctx.platform {
         Platform::Android(serial) => Android(ctx.adb).query(serial, locator, absent, wait).await,
         Platform::Ios(target) => {
             let state = if absent { "absent" } else { "present" };
-            let request = json!({"op": "query", "locator": locator, "state": state});
+            let request =
+                json!({"op": "query", "locator": locator, "state": state, "hittable": hittable});
             let reply = ctx.ios.run(target, &app(ctx)?, request, wait).await?;
             Ok((reply["found"] == true).then(|| reply["element"].clone()))
         }
@@ -347,11 +350,11 @@ async fn assert(
     let wait = wait_ms(args, 3000)?;
     let (pass, detail) = match condition {
         "exists" => {
-            let found = query(ctx, target, false, wait).await?;
+            let found = query(ctx, target, false, wait, false).await?;
             (found.is_some(), found.unwrap_or(Value::Null))
         }
         "not_exists" => {
-            let found = query(ctx, target, true, wait).await?;
+            let found = query(ctx, target, true, wait, false).await?;
             (found.is_none(), found.unwrap_or(Value::Null))
         }
         "text_equals" => {
@@ -366,7 +369,7 @@ async fn assert(
                 let remaining = deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis() as u64;
-                if let Some(el) = query(ctx, target, false, remaining).await? {
+                if let Some(el) = query(ctx, target, false, remaining, false).await? {
                     actual = shown_text(&el);
                     found = el;
                     if actual.as_deref() == Some(want) {

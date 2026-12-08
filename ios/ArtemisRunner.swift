@@ -174,7 +174,7 @@ private struct Operations {
                     }
                     return ["found": false]
                 }
-                let described = Elements.describe(element)
+                let described = Elements.describe(element, hittable: request["hittable"] as? Bool ?? true)
                 Trace.mark("describe")
                 return ["found": true, "element": described]
             }
@@ -709,18 +709,18 @@ private enum Elements {
 
     /// One element snapshot for its attributes plus one hittability query; reading
     /// each XCUIElement property instead costs one accessibility query apiece.
-    static func describe(_ element: XCUIElement) -> [String: Any] {
-        guard let node = try? element.snapshot() else {
-            return ["type": name(element.elementType), "frame": frame(element.frame),
-                    "enabled": element.isEnabled, "hittable": element.isHittable]
+    /// `hittable: false` skips that query when the caller does not use it (assert).
+    static func describe(_ element: XCUIElement, hittable: Bool = true) -> [String: Any] {
+        var out: [String: Any]
+        if let node = try? element.snapshot() {
+            out = ["type": name(node.elementType), "frame": frame(node.frame), "enabled": node.isEnabled]
+            if !node.identifier.isEmpty { out["id"] = node.identifier }
+            if !node.label.isEmpty { out["label"] = node.label }
+            if let value = node.value as? String, !value.isEmpty { out["value"] = value }
+        } else {
+            out = ["type": name(element.elementType), "frame": frame(element.frame), "enabled": element.isEnabled]
         }
-        var out: [String: Any] = [
-            "type": name(node.elementType), "frame": frame(node.frame),
-            "enabled": node.isEnabled, "hittable": element.isHittable,
-        ]
-        if !node.identifier.isEmpty { out["id"] = node.identifier }
-        if !node.label.isEmpty { out["label"] = node.label }
-        if let value = node.value as? String, !value.isEmpty { out["value"] = value }
+        if hittable { out["hittable"] = element.isHittable }
         return out
     }
 
