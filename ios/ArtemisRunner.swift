@@ -275,13 +275,14 @@ private struct Operations {
             focused.typeText(keys)
         }
         Trace.mark("typeText")
-        var value = focused.value as? String ?? ""
+        // An empty field reports its placeholder, which counts as "".
+        var value = Elements.text(focused) ?? ""
         if clear, !submit, value != text, Elements.isPlainTextInput(focused) {
             // The caret was not at the end (or keys were dropped): clear from the trailing edge and retype.
             let deadline = Date(timeIntervalSinceNow: 0.3)
             while value != text, Date() < deadline {
                 RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
-                value = focused.value as? String ?? ""
+                value = Elements.text(focused) ?? ""
             }
             if value != text {
                 for _ in 0..<3 {
@@ -292,7 +293,7 @@ private struct Operations {
                 }
                 if !payload.isEmpty { focused.typeText(payload) }
                 Trace.mark("retyped")
-                value = focused.value as? String ?? ""
+                value = Elements.text(focused) ?? ""
             }
         }
         return ["typed": true, "value": value]
