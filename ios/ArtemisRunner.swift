@@ -231,42 +231,71 @@ private struct Operations {
         let clear = request["clear"] as? Bool == true
         let submit = request["submit"] as? Bool == true
         let hasTarget = request["locator"] != nil || request["x"] != nil
+        var input: XCUIElement?
         if hasTarget {
-            // Tap center when clearing, else near the trailing edge so the caret lands after existing text.
-            switch target(dx: clear ? 0.5 : 0.92) {
-            case .success(let point): point.tap(app)
+            // Tap near the trailing edge so the caret lands after existing text, ready for deletes.
+            switch target(dx: 0.92) {
+            case .success(let point):
+                point.tap(app)
+                if let element = point.element, Elements.isTextInput(element) { input = element }
             case .failure(let error): return ["error": error.message]
             }
             Trace.mark("tap")
         }
-        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
-        if !focused.waitForExistence(timeout: hasTarget ? 0.6 : 2.0) {
-            if hasTarget, case .success(let point) = target(dx: 0.5) {
-                point.tap(app)
+        // A located text input reports its own focus in one query; otherwise search the tree.
+        let focused: XCUIElement
+        if let input, Elements.waitForFocus(input, timeout: 0.6) {
+            focused = input
+        } else {
+            let any = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
+            if !any.waitForExistence(timeout: hasTarget ? 0.6 : 2.0) {
+                if hasTarget, case .success(let point) = target(dx: 0.5) {
+                    point.tap(app)
+                }
+                guard any.waitForExistence(timeout: 1.5) else {
+                    return ["error": "No element has keyboard focus"]
+                }
             }
-            guard focused.waitForExistence(timeout: 1.5) else {
-                return ["error": "No element has keyboard focus"]
-            }
+            focused = any
         }
         Trace.mark("focus")
-        if clear {
-            // Deletes run backwards from the caret; retry from the trailing edge if text remains.
-            for _ in 0..<3 {
-                guard let current = focused.value as? String, !current.isEmpty,
-                      current != focused.placeholderValue else { break }
-                focused.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-                focused.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
-                Trace.mark("clear-pass")
-            }
-            Trace.mark("clear")
-        }
         let payload = text + (submit ? "\n" : "")
-        if !payload.isEmpty {
-            focused.typeText(payload)
+        let delete = XCUIKeyboardKey.delete.rawValue
+        var deletes = 0
+        if clear, let current = Elements.text(focused) {
+            deletes = current.count
+            if !hasTarget {
+                // The caret may be anywhere in an already focused field.
+                focused.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+            }
+        }
+        // Deletes and text go out as one keystroke stream; a clear is then checked.
+        let keys = String(repeating: delete, count: deletes) + payload
+        if !keys.isEmpty, !Synth.type(keys) {
+            focused.typeText(keys)
         }
         Trace.mark("typeText")
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.06))
-        return ["typed": true, "value": focused.value as? String ?? ""]
+        var value = focused.value as? String ?? ""
+        if clear, !submit, value != text, Elements.isPlainTextInput(focused) {
+            // The caret was not at the end (or keys were dropped): clear from the trailing edge and retype.
+            let deadline = Date(timeIntervalSinceNow: 0.3)
+            while value != text, Date() < deadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+                value = focused.value as? String ?? ""
+            }
+            if value != text {
+                for _ in 0..<3 {
+                    guard let current = Elements.text(focused) else { break }
+                    focused.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+                    focused.typeText(String(repeating: delete, count: current.count))
+                    Trace.mark("clear-pass")
+                }
+                if !payload.isEmpty { focused.typeText(payload) }
+                Trace.mark("retyped")
+                value = focused.value as? String ?? ""
+            }
+        }
+        return ["typed": true, "value": value]
     }
 
     private func scroll() -> [String: Any] {
@@ -483,6 +512,33 @@ private enum Elements {
     ]
 
     static func name(_ type: XCUIElement.ElementType) -> String { names[type] ?? "other" }
+
+    static func isTextInput(_ element: XCUIElement) -> Bool { textInputs.contains(element.elementType) }
+
+    /// A field whose value is its text (a secure field reports dots).
+    static func isPlainTextInput(_ element: XCUIElement) -> Bool {
+        let type = element.elementType
+        return textInputs.contains(type) && type != .secureTextField
+    }
+
+    /// The field's text, or nil when it is empty or showing its placeholder.
+    static func text(_ element: XCUIElement) -> String? {
+        guard let snapshot = try? element.snapshot(), let value = snapshot.value as? String,
+              !value.isEmpty, value != snapshot.placeholderValue else { return nil }
+        return value
+    }
+
+    /// Polls the element's keyboard focus (one query each) until it is set.
+    static func waitForFocus(_ element: XCUIElement, timeout: TimeInterval) -> Bool {
+        let key = NSSelectorFromString("hasKeyboardFocus")
+        guard element.responds(to: key) else { return false }
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while true {
+            if element.value(forKey: "hasKeyboardFocus") as? Bool == true { return true }
+            if Date() >= deadline { return false }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.03))
+        }
+    }
 
     static func flatten(_ root: XCUIElementSnapshot) -> [XCUIElementSnapshot] {
         var all: [XCUIElementSnapshot] = []
