@@ -239,6 +239,20 @@ iterations in run 1, and in 0 of 10 iterations in the main run.
 `type` with `value: ""` and `clear: true` returned `typed: true` but left the existing text in the
 field. The pre-run clearing step used `Appium` element clear instead.
 
+Re-check later the same day (see "After optimization"). On each target, `type` with
+`value: ""` and `clear: true` ran 5 times on a field that held `안녕하세요 모루` (8 characters) or 10
+copies of it (80 characters), with and without a target:
+
+| Build | Simulator | iPhone | Value returned and read back afterwards |
+| --- | :---: | :---: | --- |
+| `588cd88` (before the changes) | 5/5 emptied | 5/5 emptied | `Message Secretary`, the field's placeholder |
+| `f1d8718` | 5/5 emptied | 5/5 emptied | `""` |
+
+A Simulator screenshot after the `f1d8718` run showed only the placeholder in the composer. The
+original failure did not reproduce with either build. The call that produced it was not saved,
+so its cause was not found. At `588cd88` an emptied field reported its placeholder as its value.
+Since `8317e5c`, a placeholder is reported as `""`.
+
 ## Not Measured
 
 - Clean (from-scratch) `cargo build --release` time.
