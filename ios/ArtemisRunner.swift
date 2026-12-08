@@ -224,7 +224,7 @@ private struct Operations {
     private func tap() -> [String: Any] {
         switch target() {
         case .success(let point):
-            point.tap(app)
+            guard point.tap(app) else { return ["error": "The synthesized tap failed"] }
             Trace.mark("tap")
             return ["tapped": true]
         case .failure(let error):
@@ -272,7 +272,7 @@ private struct Operations {
             // A located text input reports its own focus in one query; otherwise search the tree.
             if let input, Elements.waitForFocus(input, timeout: 0.6) {
                 focused = input
-            } else if !hasTarget, let found = Elements.focusedInput(app) {
+            } else if !hasTarget, let found = Elements.focusedInput(app), Elements.waitForFocus(found, timeout: 0) {
                 focused = found
             } else {
                 let any = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
@@ -300,8 +300,12 @@ private struct Operations {
         let payload = text + (submit ? "\n" : "")
         // Deletes and text go out as one keystroke stream; a clear is then checked.
         let keys = String(repeating: delete, count: deletes) + payload
-        if !keys.isEmpty, !Synth.type(keys) {
-            focused.typeText(keys)
+        if !keys.isEmpty {
+            switch Synth.type(keys) {
+            case .done: break
+            case .failed: return ["error": "The synthesized typing failed"]
+            case .unavailable: focused.typeText(keys)
+            }
         }
         Trace.mark("typeText")
         // An empty field reports its placeholder, which counts as "".
@@ -332,7 +336,10 @@ private struct Operations {
         if let from = request["from"] as? [Double], let to = request["to"] as? [Double],
            from.count == 2, to.count == 2 {
             let (start, end) = (CGPoint(x: from[0], y: from[1]), CGPoint(x: to[0], y: to[1]))
-            if !Synth.drag(app, from: start, to: end, duration: Self.dragSeconds) {
+            switch Synth.drag(app, from: start, to: end, duration: Self.dragSeconds) {
+            case .done: break
+            case .failed: return ["error": "The synthesized drag failed"]
+            case .unavailable:
                 Elements.point(app, start.x, start.y).press(forDuration: 0.05, thenDragTo: Elements.point(app, end.x, end.y))
             }
             return ["scrolled": true]
@@ -359,7 +366,10 @@ private struct Operations {
         let rect = area ?? element.frame
         Trace.mark("locate")
         func at(_ v: CGVector) -> CGPoint { CGPoint(x: rect.minX + rect.width * v.dx, y: rect.minY + rect.height * v.dy) }
-        if !Synth.drag(app, from: at(start), to: at(end), duration: Self.dragSeconds) {
+        switch Synth.drag(app, from: at(start), to: at(end), duration: Self.dragSeconds) {
+        case .done: break
+        case .failed: return ["error": "The synthesized drag failed"]
+        case .unavailable:
             element.coordinate(withNormalizedOffset: start)
                 .press(forDuration: 0.05, thenDragTo: element.coordinate(withNormalizedOffset: end))
         }
@@ -413,13 +423,20 @@ private struct Point {
     let element: XCUIElement?
     let dx: CGFloat
 
-    func tap(_ app: XCUIApplication) {
-        if Synth.tap(app, screen) { return }
+    /// False only when the synthesized tap was sent and failed; it is never replayed.
+    @discardableResult
+    func tap(_ app: XCUIApplication) -> Bool {
+        switch Synth.tap(app, screen) {
+        case .done: return true
+        case .failed: return false
+        case .unavailable: break
+        }
         if let element {
             element.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)).tap()
         } else {
             Elements.point(app, screen.x, screen.y).tap()
         }
+        return true
     }
 }
 
@@ -428,24 +445,28 @@ private struct Point {
 /// API re-resolves its element and costs 0.4-0.8 s per tap; this path costs one
 /// daemon round trip (~0.28 s measured on both a Simulator and an iPhone).
 /// These are private XCTest selectors, so every call checks them and returns
-/// false (and the caller uses the public API) when one is missing or the app is
-/// not in portrait, where element frames and event points share one space.
+/// `.unavailable` (and the caller uses the public API) when one is missing or the
+/// app is not in portrait, where element frames and event points share one space.
+/// A sent event that fails is `.failed` and is not replayed through the public API,
+/// so a tap or keystroke is never delivered twice.
 @MainActor
 private enum Synth {
+    enum Sent { case done, failed, unavailable }
+
     /// Characters per second; WebDriverAgent defaults to 60, devicekit-ios to 30.
     static let typingSpeed: UInt64 = 240
 
-    static func tap(_ app: XCUIApplication, _ point: CGPoint) -> Bool {
+    static func tap(_ app: XCUIApplication, _ point: CGPoint) -> Sent {
         guard portrait(app), let path = touch(at: point),
-              let (lift, sel) = method(path, "liftUpAtOffset:", Lift.self) else { return false }
+              let (lift, sel) = method(path, "liftUpAtOffset:", Lift.self) else { return .unavailable }
         lift(path, sel, 0.05)
         return send(path)
     }
 
-    static func drag(_ app: XCUIApplication, from: CGPoint, to: CGPoint, duration: TimeInterval) -> Bool {
+    static func drag(_ app: XCUIApplication, from: CGPoint, to: CGPoint, duration: TimeInterval) -> Sent {
         guard portrait(app), let path = touch(at: from),
               let (move, moveSel) = method(path, "moveToPoint:atOffset:", Move.self),
-              let (lift, liftSel) = method(path, "liftUpAtOffset:", Lift.self) else { return false }
+              let (lift, liftSel) = method(path, "liftUpAtOffset:", Lift.self) else { return .unavailable }
         let steps = 12
         for step in 1...steps {
             let t = CGFloat(step) / CGFloat(steps)
@@ -473,10 +494,10 @@ private enum Synth {
     }
 
     /// Types into whatever has keyboard focus. Delete keys (`\u{8}`) are keystrokes too.
-    static func type(_ text: String) -> Bool {
+    static func type(_ text: String) -> Sent {
         guard let path = make("initForTextInput", Init.self, { $0($1, $2) }),
               let (typeText, sel) = method(path, "typeText:atOffset:typingSpeed:shouldRedact:", TypeText.self)
-        else { return false }
+        else { return .unavailable }
         typeText(path, sel, text as NSString, 0, typingSpeed, false)
         return send(path)
     }
@@ -501,7 +522,7 @@ private enum Synth {
         return (unsafeBitCast(target.method(for: selector), to: T.self), selector)
     }
 
-    /// `alloc` plus one `init…` selector on a private class named by `name`'s owner.
+    /// `alloc` plus one `init…` selector on the private class `className`.
     private static func make<T>(_ initName: String, _: T.Type, _ call: (T, NSObject, Selector) -> NSObject,
                                 className: String = "XCPointerEventPath") -> NSObject? {
         guard let cls = NSClassFromString(className) as? NSObject.Type,
@@ -515,7 +536,7 @@ private enum Synth {
     }
 
     /// Sends one path and waits for the daemon to finish playing it back.
-    private static func send(_ path: NSObject) -> Bool {
+    private static func send(_ path: NSObject) -> Sent {
         guard let record = make("initWithName:interfaceOrientation:", RecordInit.self,
                                 { $0($1, $2, "artemis" as NSString, 1) }, className: "XCSynthesizedEventRecord"),
               let (add, addSel) = method(record, "addPointerEventPath:", Add.self),
@@ -524,7 +545,7 @@ private enum Synth {
               session.responds(to: NSSelectorFromString("daemonProxy")),
               let proxy = session.perform(NSSelectorFromString("daemonProxy"))?.takeUnretainedValue() as? NSObject,
               let (synthesize, sel) = method(proxy, "_XCT_synthesizeEvent:completion:", Synthesize.self)
-        else { return false }
+        else { return .unavailable }
         add(record, addSel, path)
         var finished = false
         var failed = false
@@ -538,7 +559,7 @@ private enum Synth {
         while !finished && Date() < deadline {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.002))
         }
-        return finished && !failed
+        return finished && !failed ? .done : .failed
     }
 }
 
