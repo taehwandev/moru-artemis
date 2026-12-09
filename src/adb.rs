@@ -95,6 +95,15 @@ impl AdbClient {
         cmd
     }
 
+    /// An `adb -s <serial> <args>` command for a long-running stream such as
+    /// `logcat`; the caller owns spawning, piping and killing it.
+    pub fn stream_command(&self, serial: &str, args: &[&str]) -> Result<Command, String> {
+        let serial = Self::validate_serial(serial)?;
+        let mut cmd = self.base_cmd();
+        cmd.arg("-s").arg(serial).args(args);
+        Ok(cmd)
+    }
+
     async fn run_raw(&self, args: &[&str], wait_secs: u64) -> Result<Vec<u8>, String> {
         let mut cmd = self.base_cmd();
         cmd.args(args);

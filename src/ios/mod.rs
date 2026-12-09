@@ -1,4 +1,5 @@
 mod build;
+mod bundle;
 mod device;
 mod runner;
 mod target;
@@ -11,6 +12,7 @@ use uuid::Uuid;
 
 use device::PhysicalDevice;
 use runner::Runner;
+pub(crate) use bundle::bundle_id;
 pub(crate) use target::Target;
 
 /// iOS backend for Simulators and physical devices, sharing warm runners.
@@ -84,21 +86,6 @@ impl Ios {
     pub(crate) async fn shutdown(&self) {
         self.0.shutdown().await;
     }
-}
-
-fn bundle_id(bundle: &str) -> Result<&str, String> {
-    if bundle.len() > 255
-        || !bundle.contains('.')
-        || bundle.split('.').any(|segment| {
-            segment.is_empty()
-                || !segment
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        })
-    {
-        return Err("bundle_id must be an app bundle identifier".into());
-    }
-    Ok(bundle)
 }
 
 async fn require_booted(udid: &str) -> Result<(), String> {
@@ -183,17 +170,4 @@ async fn xcrun(args: &[&str], secs: u64) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(output.stdout)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bundle_id_accepts_reverse_dns_only() {
-        assert!(bundle_id("app.thdev.moru.mobile").is_ok());
-        for bad in ["", "nodot", "a..b", "a.b c", "a.b/c"] {
-            assert!(bundle_id(bad).is_err(), "{bad}");
-        }
-    }
 }

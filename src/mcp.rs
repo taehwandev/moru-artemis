@@ -322,7 +322,8 @@ impl McpServer {
 }
 
 fn needs_awake_device(name: &str) -> bool {
-    name != "devices" && name != ScreenOffTool::NAME
+    // Reading logs needs no screen; a capture start launches the app itself.
+    name != "devices" && name != "logs" && name != ScreenOffTool::NAME
 }
 
 /// Shared tools, then Android-only tools. Older Android tool names stay callable but unlisted.
@@ -690,6 +691,7 @@ mod tests {
     fn power_guard_skips_listing_and_mode_tools() {
         assert!(!needs_awake_device("devices"));
         assert!(!needs_awake_device(ScreenOffTool::NAME));
+        assert!(!needs_awake_device("logs"));
         assert!(needs_awake_device("screenshot"));
         assert!(needs_awake_device("tap"));
         assert!(needs_awake_device("hierarchy"));
@@ -709,7 +711,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         let tap = tools.iter().find(|t| t["name"] == "tap").unwrap();
         assert_eq!(tap["inputSchema"]["required"], json!(["device"]));
         assert!(tools

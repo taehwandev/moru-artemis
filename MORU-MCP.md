@@ -46,6 +46,7 @@ backend, and any other id (an ADB serial) goes to Android.
 | `wait` | target, optional `state` (`present`/`absent`), `timeout_ms` | Waits up to `timeout_ms` (default 5,000, max 30,000) |
 | `assert` | target, `condition` (`exists`/`not_exists`/`text_equals`), `value` for `text_equals`, optional `timeout_ms` | `passed`; a failure is a tool error that carries a screenshot and the compact snapshot |
 | `press_key` | `key`: `home`, `back` (Android), `enter`, or an Android `KEYCODE_*` | Presses it |
+| `logs` | optional `action` (`start`/`read`/`stop`, default `read`), `app`, `pattern`, `regex`, `category`, `max_lines`, `since` | JSON `lines`, `cursor`, `more`, `dropped`, `running` (and `exit` once the stream ended); see [Device logs](#device-logs) |
 
 A **target** is one of:
 
@@ -63,6 +64,40 @@ A **target** is one of:
 - `x`/`y`: iOS points or Android pixels, as printed in the snapshot.
 
 The legacy argument names `device_serial` and `package_name` are still accepted.
+
+#### Device logs
+
+`logs` with `action: "start"` begins a background capture of one app's log
+lines on that device; later calls read from it without blocking the server.
+
+- **iOS device:** runs `xcrun devicectl device process launch --terminate-existing
+  --console` with `OS_ACTIVITY_DT_MODE=YES`, so `os_log`/`Logger` lines are
+  mirrored to the console stream, e.g.
+  `2026-12-09 22:41:55.437660+0900 Moru[10676:940095] [route] event=live_frame_applied stage=lan_view`.
+  **Starting a capture relaunches the app.** `app` (bundle id) is required
+  unless `launch_app` already set it.
+- **iOS Simulator:** the same through `simctl launch --console
+  --terminate-running-process` (`SIMCTL_CHILD_OS_ACTIVITY_DT_MODE=YES`).
+- **Android:** `adb -s <serial> logcat -v threadtime --pid=<pid>` with the
+  app's recent lines (up to 500) first. The pid comes from `pidof <app>`; an app that is
+  not running is launched first. Without `app` the whole logcat is followed from
+  now. If the app restarts (new pid), call `start` again.
+
+Each capture keeps the newest 5,000 lines (longer lines are cut at 2,000 bytes).
+A read returns at most `max_lines` (default 200, max 1,000) matching lines:
+
+- without `since`, the newest matches (a tail);
+- with `since` (a `cursor` from an earlier result, or `"last"` for the cursor
+  of this device's previous read), the oldest matches after it, so paging with
+  the returned `cursor` loses nothing. `more` is true when matches remain;
+  `dropped` counts lines after `since` that were already evicted.
+
+Filters combine: `pattern` is a substring (a regex with `regex: true`), and
+`category` is the iOS `[category]` (the part after `subsystem:` when present) or
+the Android tag, matched exactly and case-insensitively. `start` returns the
+first lines read; `stop` ends the stream (the app keeps running), as does
+starting another capture on the device or closing the server. `logs` does not
+wake an Android device.
 
 ### Opt-in tools
 | Tool | Arguments | Result |
@@ -125,7 +160,7 @@ stops composition and screenshots turn black.
 
 #### Wake before every device tool
 
-Every device tool (all except `devices` and `screen_off_mode`) first reads
+Every device tool (all except `devices`, `logs` and `screen_off_mode`) first reads
 `dumpsys power` (`mWakefulness`) and the keyguard state. An `Asleep`, `Dozing`
 or `Dreaming` device is woken with `KEYCODE_WAKEUP`; in screen-off mode the panel
 is powered down again after the wake (it lights briefly while the system wakes).

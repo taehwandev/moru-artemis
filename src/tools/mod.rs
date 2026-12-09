@@ -7,6 +7,7 @@
 mod actions;
 mod android;
 mod flow;
+mod logs;
 mod model;
 mod schema;
 mod snapshot;
@@ -48,6 +49,7 @@ struct State {
 #[derive(Clone, Default)]
 pub(crate) struct Tools {
     ios: Ios,
+    logs: logs::Logs,
     state: Arc<Mutex<State>>,
 }
 
@@ -78,6 +80,7 @@ impl Tools {
     }
 
     pub(crate) async fn shutdown(&self) {
+        self.logs.stop_all();
         self.ios.shutdown().await;
     }
 
@@ -91,6 +94,7 @@ impl Tools {
             "devices" => return self.devices(adb).await,
             "flow_record" => return self.flow_record(args).await,
             "flow_replay" => return self.flow_replay(adb, args).await,
+            "logs" => return self.logs(adb, args).await,
             _ => {}
         }
         let device = device_arg(args)?.to_string();
@@ -143,6 +147,23 @@ impl Tools {
             }
         }
         Ok(super::json_result(&json!({"devices": out, "notes": notes})))
+    }
+
+    /// `logs`: a started capture also makes its app the device default.
+    async fn logs(&self, adb: &AdbClient, args: &Map<String, Value>) -> Result<Value, String> {
+        let device = device_arg(args)?.to_string();
+        let platform = Platform::parse(&device);
+        let app = self.app_arg(&device, args).await;
+        let result = self
+            .logs
+            .call(adb, &platform, &device, app.clone(), args)
+            .await?;
+        if args.get("action").and_then(Value::as_str) == Some("start") {
+            if let Some(app) = app {
+                self.state.lock().await.apps.insert(device, app);
+            }
+        }
+        Ok(result)
     }
 
     async fn resolve_aim(

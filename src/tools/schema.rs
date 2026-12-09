@@ -5,7 +5,7 @@
 use serde_json::{json, Map, Value};
 
 /// Shared tools, always listed.
-pub(crate) const CORE: [&str; 10] = [
+pub(crate) const CORE: [&str; 11] = [
     "devices",
     "launch_app",
     "screenshot",
@@ -16,6 +16,7 @@ pub(crate) const CORE: [&str; 10] = [
     "wait",
     "assert",
     "press_key",
+    "logs",
 ];
 /// Opt-in tools (`ARTEMIS_TOOLSETS=flow`).
 pub(crate) const FLOW: [&str; 2] = ["flow_record", "flow_replay"];
@@ -147,6 +148,21 @@ pub(crate) fn definitions(names: &[&str]) -> Vec<Value> {
                     &["key"],
                     false,
                 ),
+                "logs" => tool(
+                    name,
+                    "Read app log lines. action=start captures `app` (iOS relaunches it with \
+                    os_log mirrored to the console; Android follows logcat for its pid); \
+                    read (default) returns the newest max_lines (default 200), or lines after \
+                    `since` (a returned cursor, or \"last\"), filtered by pattern (substring, \
+                    regex=true for a regex) and category (iOS category / Android tag); stop ends it.",
+                    json!({"action": {"enum": ["start", "read", "stop"]}, "app": app,
+                        "pattern": {"type": "string"}, "regex": {"type": "boolean"},
+                        "category": {"type": "string"},
+                        "max_lines": {"type": "integer", "minimum": 1, "maximum": 1000},
+                        "since": {"type": ["integer", "string"]}}),
+                    &[],
+                    false,
+                ),
                 "flow_record" => tool(
                     name,
                     "Start or stop recording successful tool calls as a named flow.",
@@ -180,6 +196,7 @@ mod tests {
         assert_eq!(tap["inputSchema"]["required"], json!(["device"]));
         assert!(tap["inputSchema"]["properties"]["ref"].is_object());
         assert_eq!(defs[0]["inputSchema"]["required"], json!([]));
-        assert_eq!(defs[11]["inputSchema"]["required"], json!(["name"]));
+        assert_eq!(defs[10]["inputSchema"]["required"], json!(["device"]));
+        assert_eq!(defs[12]["inputSchema"]["required"], json!(["name"]));
     }
 }
