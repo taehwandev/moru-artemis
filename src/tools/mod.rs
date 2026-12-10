@@ -12,7 +12,7 @@ mod model;
 mod schema;
 mod snapshot;
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Instant};
 
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
@@ -91,7 +91,7 @@ impl Tools {
         args: &Map<String, Value>,
     ) -> Result<Value, String> {
         match name {
-            "devices" => return self.devices(adb).await,
+            "devices" => return self.devices(adb, args).await,
             "flow_record" => return self.flow_record(args).await,
             "flow_replay" => return self.flow_replay(adb, args).await,
             "logs" => return self.logs(adb, args).await,
@@ -129,23 +129,13 @@ impl Tools {
         Ok(result.value)
     }
 
-    async fn devices(&self, adb: &AdbClient) -> Result<Value, String> {
-        let mut out = vec![];
-        let mut notes = vec![];
-        match adb.devices().await {
-            Ok(serials) => out.extend(
-                serials
-                    .into_iter()
-                    .map(|s| json!({"id": s, "platform": "android"})),
-            ),
-            Err(e) => notes.push(format!("android: {e}")),
-        }
-        if cfg!(target_os = "macos") {
-            match self.ios.devices().await {
-                Ok(list) => out.extend(list),
-                Err(e) => notes.push(format!("ios: {e}")),
-            }
-        }
+    /// `devices`: iOS (`simctl`/`devicectl`) is probed only when `platform`
+    /// asks for it, so an Android-only run never wakes Xcode or CoreDevice.
+    async fn devices(&self, adb: &AdbClient, args: &Map<String, Value>) -> Result<Value, String> {
+        let scope = Scope::from_args(args)?;
+        let ios_available = cfg!(target_os = "macos");
+        let (out, notes) =
+            list_devices(scope, ios_available, adb.devices(), || self.ios.devices()).await;
         Ok(super::json_result(&json!({"devices": out, "notes": notes})))
     }
 
@@ -292,6 +282,76 @@ fn recorded_args(args: &Map<String, Value>, aim: Option<&Aim>) -> Map<String, Va
     out
 }
 
+/// Which backends `devices` probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Android,
+    Ios,
+    All,
+}
+
+impl Scope {
+    /// `platform`: `android` (default), `ios`, or `all`/`both`.
+    fn from_args(args: &Map<String, Value>) -> Result<Self, String> {
+        match args.get("platform").and_then(Value::as_str) {
+            None | Some("android") => Ok(Self::Android),
+            Some("ios") => Ok(Self::Ios),
+            Some("all" | "both") => Ok(Self::All),
+            Some(other) => Err(format!(
+                "Unknown platform `{other}`; use android, ios or all"
+            )),
+        }
+    }
+
+    fn android(self) -> bool {
+        matches!(self, Self::Android | Self::All)
+    }
+
+    fn ios(self) -> bool {
+        matches!(self, Self::Ios | Self::All)
+    }
+}
+
+/// Lists devices for `scope`. `ios` is only called (and its future only
+/// built) when the scope includes iOS and the host can run it.
+async fn list_devices<A, I, F>(
+    scope: Scope,
+    ios_available: bool,
+    android: A,
+    ios: I,
+) -> (Vec<Value>, Vec<String>)
+where
+    A: Future<Output = Result<Vec<String>, String>>,
+    I: FnOnce() -> F,
+    F: Future<Output = Result<Vec<Value>, String>>,
+{
+    let mut out = vec![];
+    let mut notes = vec![];
+    if scope.android() {
+        match android.await {
+            Ok(serials) => out.extend(
+                serials
+                    .into_iter()
+                    .map(|s| json!({"id": s, "platform": "android"})),
+            ),
+            Err(e) => notes.push(format!("android: {e}")),
+        }
+    }
+    if scope.ios() {
+        if ios_available {
+            match ios().await {
+                Ok(list) => out.extend(list),
+                Err(e) => notes.push(format!("ios: {e}")),
+            }
+        } else {
+            notes.push("ios: needs macOS".into());
+        }
+    } else {
+        notes.push("ios: not probed; pass platform=ios or all".into());
+    }
+    (out, notes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +391,71 @@ mod tests {
         let args = args.as_object().unwrap();
         assert_eq!(device_arg(args).unwrap(), "emulator-5554");
         assert_eq!(app_from(args), Some("a.b"));
+    }
+
+    fn spy_ios(
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl FnOnce() -> std::future::Ready<Result<Vec<Value>, String>> {
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok(vec![json!({"id": "SIM", "platform": "ios"})]))
+        }
+    }
+
+    fn fake_android() -> std::future::Ready<Result<Vec<String>, String>> {
+        std::future::ready(Ok(vec!["emulator-5554".into()]))
+    }
+
+    fn scope(args: Value) -> Result<Scope, String> {
+        Scope::from_args(args.as_object().unwrap())
+    }
+
+    #[test]
+    fn devices_scope_defaults_to_android() {
+        assert_eq!(scope(json!({})).unwrap(), Scope::Android);
+        assert_eq!(
+            scope(json!({"platform": "android"})).unwrap(),
+            Scope::Android
+        );
+        assert_eq!(scope(json!({"platform": "ios"})).unwrap(), Scope::Ios);
+        assert_eq!(scope(json!({"platform": "all"})).unwrap(), Scope::All);
+        assert_eq!(scope(json!({"platform": "both"})).unwrap(), Scope::All);
+        assert!(scope(json!({"platform": "web"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn android_only_devices_never_call_ios() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (out, notes) =
+            list_devices(Scope::Android, true, fake_android(), spy_ios(&calls)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            out,
+            vec![json!({"id": "emulator-5554", "platform": "android"})]
+        );
+        assert!(notes.iter().any(|n| n.contains("not probed")));
+    }
+
+    #[tokio::test]
+    async fn ios_and_all_scopes_call_ios() {
+        for (scope, len) in [(Scope::Ios, 1), (Scope::All, 2)] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (out, _) = list_devices(scope, true, fake_android(), spy_ios(&calls)).await;
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{scope:?}"
+            );
+            assert_eq!(out.len(), len, "{scope:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ios_scope_off_macos_reports_instead_of_calling() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_, notes) = list_devices(Scope::Ios, false, fake_android(), spy_ios(&calls)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(notes, vec!["ios: needs macOS".to_string()]);
     }
 }

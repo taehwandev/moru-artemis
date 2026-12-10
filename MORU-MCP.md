@@ -36,7 +36,7 @@ backend, and any other id (an ADB serial) goes to Android.
 ### Cross-platform tools
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `devices` | None | JSON `devices` (`id`, `platform`, and for iOS `kind`, `name`, `state`) plus `notes` for an unavailable backend |
+| `devices` | optional `platform`: `android` (default), `ios`, or `all` | JSON `devices` (`id`, `platform`, and for iOS `kind`, `name`, `state`) plus `notes` for an unavailable or unprobed backend; iOS (`simctl`/`devicectl`) runs only for `ios` or `all`, so an Android-only run never wakes Xcode or prompts for Touch ID |
 | `launch_app` | `app` (Android package or iOS bundle id) | Launches it; later calls on that device default `app` to it |
 | `screenshot` | None | An image (JPEG on Android, PNG on iOS) |
 | `snapshot` | optional `full` | Interactive elements, one line each: `@e3 [button] "Send" #send-button @366,554 58x34`; `full: true` lists every element |
@@ -133,7 +133,8 @@ Android typing uses `adb shell input text` for ASCII, and for non-ASCII text
   became `type` (the typed string is `value`); `swipe`/`scroll_to_element`
   became `scroll`; `wait_for_element` became `wait`; `hierarchy` became
   `snapshot` with `full: true`.
-- `devices` returns JSON for both platforms instead of a list of serials.
+- `devices` returns JSON instead of a list of serials; it lists Android by
+  default and iOS only with `platform: "ios"` or `"all"`.
 - The `ios_*` tools are gone; use the shared tools with an iOS `device`.
 - The old Android tool names (`hierarchy`, `wait_for_element`, `swipe`,
   `input_text`, `tap_element`, `tap_element_and_wait`, `input_element`,

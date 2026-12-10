@@ -63,9 +63,9 @@ pub(crate) fn definitions(names: &[&str]) -> Vec<Value> {
             Some(match *name {
                 "devices" => tool(
                     name,
-                    "List Android devices/emulators and iOS Simulators/devices; \
-                    use an id as `device`.",
-                    json!({}),
+                    "List devices; use an id as `device`. `platform` picks the backend: \
+                    android (default, never touches Xcode/iOS), ios, or all.",
+                    json!({"platform": {"enum": ["android", "ios", "all"]}}),
                     &[],
                     false,
                 ),
