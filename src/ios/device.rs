@@ -164,13 +164,13 @@ mod tests {
     fn summary_keeps_only_physical_ios_devices() {
         let physical = json!({
             "hardwareProperties": {"reality": "physical", "platform": "iOS",
-                "udid": "00008140-001C2C1C0EE1401C", "marketingName": "iPhone 16 Pro Max"},
+                "udid": "00008110-000A1B2C3D4E5F60", "marketingName": "iPhone 16 Pro Max"},
             "deviceProperties": {"name": "Phone", "osVersionNumber": "27.3"},
             "connectionProperties": {"pairingState": "paired", "transportType": "wired"}
         });
         assert_eq!(
             summary(&physical).unwrap()["udid"],
-            "00008140-001C2C1C0EE1401C"
+            "00008110-000A1B2C3D4E5F60"
         );
         let mut simulated = physical.clone();
         simulated["hardwareProperties"]["reality"] = json!("simulated");

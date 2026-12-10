@@ -268,7 +268,7 @@ mod tests {
     async fn ios_start_requires_an_app_and_unknown_actions_fail() {
         let logs = Logs::default();
         let adb = AdbClient::new();
-        let ios = Platform::parse("00008140-001C2C1C0EE1401C");
+        let ios = Platform::parse("00008110-000A1B2C3D4E5F60");
         let start = args(json!({"action": "start"}));
         assert!(logs.call(&adb, &ios, "x", None, &start).await.is_err());
         let bad = args(json!({"action": "tail"}));

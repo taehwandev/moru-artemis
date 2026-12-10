@@ -49,8 +49,8 @@ mod tests {
             Target::Simulator("2580AF8A-A230-4F73-ACD6-683D5F5B8DDC".into())
         );
         assert_eq!(
-            Target::parse("00008140-001c2c1c0ee1401c").unwrap(),
-            Target::Device("00008140-001C2C1C0EE1401C".into())
+            Target::parse("00008110-000a1b2c3d4e5f60").unwrap(),
+            Target::Device("00008110-000A1B2C3D4E5F60".into())
         );
         assert!(matches!(
             Target::parse(&"a1".repeat(20)).unwrap(),
@@ -59,8 +59,8 @@ mod tests {
         for bad in [
             "",
             "booted",
-            "00008140-001C2C1C0EE1401",
-            "0000814G-001C2C1C0EE1401C",
+            "00008110-000A1B2C3D4E5F6",
+            "0000811G-000A1B2C3D4E5F60",
         ] {
             assert!(Target::parse(bad).is_err(), "{bad}");
         }

@@ -127,11 +127,11 @@ mod tests {
 
     #[test]
     fn ios_device_relaunches_with_console_and_dt_mode() {
-        let target = Target::parse("00008140-001C2C1C0EE1401C").unwrap();
+        let target = Target::parse("00008110-000A1B2C3D4E5F60").unwrap();
         let source = Source::ios(&target, "app.thdev.moru.mobile").unwrap();
         assert_eq!(
             args(&source).join(" "),
-            "xcrun devicectl device process launch --device 00008140-001C2C1C0EE1401C \
+            "xcrun devicectl device process launch --device 00008110-000A1B2C3D4E5F60 \
 --terminate-existing --console --environment-variables {\"OS_ACTIVITY_DT_MODE\":\"YES\"} \
 app.thdev.moru.mobile"
         );

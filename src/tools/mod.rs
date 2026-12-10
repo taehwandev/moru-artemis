@@ -304,7 +304,7 @@ mod tests {
         ));
         assert!(matches!(Platform::parse("R5CT12345"), Platform::Android(_)));
         assert!(matches!(
-            Platform::parse("00008140-001C2C1C0EE1401C"),
+            Platform::parse("00008110-000A1B2C3D4E5F60"),
             Platform::Ios(_)
         ));
         assert!(matches!(
