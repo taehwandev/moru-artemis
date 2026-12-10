@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "moru-artemis"
-version = "26.50.2"
+version = "26.50.3"
 dependencies = [
  "base64",
  "image",
