@@ -31,16 +31,22 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package archive
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE_SUFFIX: ${{ matrix.ext }}
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/moru-artemis${{ matrix.ext }}" "dist/moru-artemis-${{ matrix.target }}${{ matrix.ext }}"
+          mkdir -p dist/package
+          cp "target/$TARGET/release/moru-artemis$EXE_SUFFIX" LICENSE NOTICE THIRD-PARTY-LICENSES.html dist/package/
+          tar -czf "dist/moru-artemis-$TARGET.tar.gz" -C dist/package \
+            "moru-artemis$EXE_SUFFIX" LICENSE NOTICE THIRD-PARTY-LICENSES.html
       - uses: actions/upload-artifact@v4
         with:
           name: moru-artemis-${{ matrix.target }}
-          path: dist/*
+          path: dist/moru-artemis-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
 
   publish:
     needs: build

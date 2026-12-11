@@ -15,6 +15,17 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check third-party licenses
+        shell: bash
+        run: |
+          archive=cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --location --silent --show-error --output "$archive" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$archive"
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          "./${archive%.tar.gz}/cargo-about" generate --locked --fail about.hbs \
+            --output-file "$RUNNER_TEMP/crate-licenses.html"
+          diff -u THIRD-PARTY-LICENSES.html <(tr -d '\r' < "$RUNNER_TEMP/crate-licenses.html")
       - run: cargo test
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo build --release

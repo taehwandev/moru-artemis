@@ -13,6 +13,9 @@ by **Minitap, Inc.** (Apache-2.0); this project credits Minitap, Inc. for that w
 
 ## Build and connect
 
+For a prebuilt executable, follow the [release archive instructions](README.md#download-or-build).
+To build from source:
+
 ```sh
 git clone https://github.com/taehwandev/moru-artemis.git
 cd moru-artemis
@@ -21,7 +24,7 @@ cargo build --release
 
 Configure an MCP server named `moru-artemis` in your host with:
 
-- **command:** the absolute path to `target/release/moru-artemis`
+- **command:** the absolute path to the extracted executable or to `target/release/moru-artemis` (`moru-artemis.exe` on Windows)
 - **args:** none (`[]`)
 - **optional env:** `ADB_HOST` (default `localhost`), `ADB_PORT` (default `5037`), `ADB_PATH` (default `adb`)
 
