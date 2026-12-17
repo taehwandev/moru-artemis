@@ -38,10 +38,15 @@ jobs:
           TARGET: ${{ matrix.target }}
           EXE_SUFFIX: ${{ matrix.ext }}
         run: |
+          set -o pipefail
+          archive="dist/moru-artemis-$TARGET.tar.gz"
           mkdir -p dist/package
           cp "target/$TARGET/release/moru-artemis$EXE_SUFFIX" LICENSE NOTICE THIRD-PARTY-LICENSES.html dist/package/
-          tar -czf "dist/moru-artemis-$TARGET.tar.gz" -C dist/package \
+          tar -czf "$archive" -C dist/package \
             "moru-artemis$EXE_SUFFIX" LICENSE NOTICE THIRD-PARTY-LICENSES.html
+          for license_file in LICENSE NOTICE THIRD-PARTY-LICENSES.html; do
+            tar -xOzf "$archive" "$license_file" | cmp "$license_file" -
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: moru-artemis-${{ matrix.target }}
